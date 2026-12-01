@@ -419,9 +419,16 @@ func streamAssistantResponse(ctx context.Context, currentCtx *AgentContext, cfg 
 		case ai.AssistantEventTextStart, ai.AssistantEventTextDelta, ai.AssistantEventTextEnd,
 			ai.AssistantEventThinkingStart, ai.AssistantEventThinkingDelta, ai.AssistantEventThinkingEnd,
 			ai.AssistantEventToolCallStart, ai.AssistantEventToolCallDelta, ai.AssistantEventToolCallEnd:
-			if addedPartial && ev.Partial != nil {
+			if ev.Partial != nil {
 				p := ev.Partial.Clone()
-				currentCtx.Messages[len(currentCtx.Messages)-1] = p
+				if !addedPartial {
+					currentCtx.Messages = append(currentCtx.Messages, p)
+					addedPartial = true
+					pStart := p.Clone()
+					emit(Event{Type: EventMessageStart, Message: &pStart})
+				} else {
+					currentCtx.Messages[len(currentCtx.Messages)-1] = p
+				}
 				pEmit := p.Clone()
 				evCopy := ev
 				emit(Event{
