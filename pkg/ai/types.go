@@ -714,34 +714,56 @@ func CalculateCost(m Model, u *Usage) {
 	}
 }
 
+func isThinkingLevelSupported(m Model, lvl ThinkingLevel) bool {
+	if !m.Reasoning {
+		return lvl == ThinkingOff
+	}
+	if lvl == ThinkingOff {
+		if m.ThinkingLevelMap != nil {
+			if v, exists := m.ThinkingLevelMap["off"]; exists && v == nil {
+				return false
+			}
+		}
+		return true
+	}
+	if len(m.ThinkingLevelMap) == 0 {
+		return lvl != ThinkingXHigh && lvl != ThinkingMax
+	}
+	v, exists := m.ThinkingLevelMap[string(lvl)]
+	if exists {
+		return v != nil
+	}
+	// Standard levels (minimal..high) default to identity when omitted; xhigh/max require explicit mapping.
+	return lvl != ThinkingXHigh && lvl != ThinkingMax
+}
+
 // ClampThinkingLevel maps a requested ThinkingLevel to one supported by m.
 func ClampThinkingLevel(m Model, requested ThinkingLevel) ThinkingLevel {
 	if !m.Reasoning || requested == "" || requested == ThinkingOff {
-		return ThinkingOff
-	}
-	if len(m.ThinkingLevelMap) == 0 {
-		if requested == ThinkingXHigh || requested == ThinkingMax {
-			return ThinkingHigh
+		if m.Reasoning && isThinkingLevelSupported(m, ThinkingOff) {
+			return ThinkingOff
 		}
+		if !m.Reasoning {
+			return ThinkingOff
+		}
+	}
+	if requested != "" && isThinkingLevelSupported(m, requested) {
 		return requested
 	}
-	if v, exists := m.ThinkingLevelMap[string(requested)]; exists && v != nil {
-		return requested
-	}
-	// Find closest supported non-nil level, preferring lower first then higher.
+	// Find closest supported level, preferring lower first then higher.
 	idx := slices.Index(AllThinkingLevels, requested)
 	if idx < 0 {
 		idx = slices.Index(AllThinkingLevels, ThinkingMedium)
 	}
-	for i := idx - 1; i >= 1; i-- {
+	for i := idx - 1; i >= 0; i-- {
 		lvl := AllThinkingLevels[i]
-		if v, exists := m.ThinkingLevelMap[string(lvl)]; !exists || v != nil {
+		if isThinkingLevelSupported(m, lvl) {
 			return lvl
 		}
 	}
 	for i := idx + 1; i < len(AllThinkingLevels); i++ {
 		lvl := AllThinkingLevels[i]
-		if v, exists := m.ThinkingLevelMap[string(lvl)]; exists && v != nil {
+		if isThinkingLevelSupported(m, lvl) {
 			return lvl
 		}
 	}
@@ -753,18 +775,14 @@ func AvailableThinkingLevels(m Model) []ThinkingLevel {
 	if !m.Reasoning {
 		return []ThinkingLevel{ThinkingOff}
 	}
-	levels := []ThinkingLevel{ThinkingOff}
-	if len(m.ThinkingLevelMap) == 0 {
-		return []ThinkingLevel{ThinkingOff, ThinkingMinimal, ThinkingLow, ThinkingMedium, ThinkingHigh}
-	}
-	for _, lvl := range AllThinkingLevels[1:] {
-		if v, exists := m.ThinkingLevelMap[string(lvl)]; exists && v != nil {
+	var levels []ThinkingLevel
+	for _, lvl := range AllThinkingLevels {
+		if isThinkingLevelSupported(m, lvl) {
 			levels = append(levels, lvl)
 		}
 	}
-	if len(levels) == 1 {
-		// Reasoning=true with empty non-nil entries falls back to standard levels.
-		return []ThinkingLevel{ThinkingOff, ThinkingLow, ThinkingMedium, ThinkingHigh}
+	if len(levels) == 0 {
+		return []ThinkingLevel{ThinkingOff}
 	}
 	return levels
 }

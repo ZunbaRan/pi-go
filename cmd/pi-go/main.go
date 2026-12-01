@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"pi-go/pkg/ai"
 	"pi-go/pkg/rpc"
@@ -272,6 +273,45 @@ func loadFileAttachments(cwd string, paths []string) (textPrefix string, images 
 	return strings.Join(textParts, "\n\n"), images, nil
 }
 
+func readPipedStdin(hasArgs bool) string {
+	stat, err := os.Stdin.Stat()
+	if err != nil || (stat.Mode()&os.ModeCharDevice) != 0 {
+		return ""
+	}
+	if !hasArgs {
+		b, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(b))
+	}
+	// When CLI prompt/file args are already provided, avoid blocking forever if a parent
+	// daemon/runner spawned pi-go with an open idle stdin pipe that never sends data or EOF.
+	type firstRead struct {
+		chunk []byte
+		err   error
+	}
+	ch := make(chan firstRead, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		n, rErr := os.Stdin.Read(buf)
+		ch <- firstRead{chunk: buf[:n], err: rErr}
+	}()
+	select {
+	case fr := <-ch:
+		if len(fr.chunk) == 0 {
+			return ""
+		}
+		if fr.err != nil {
+			return strings.TrimSpace(string(fr.chunk))
+		}
+		rest, _ := io.ReadAll(os.Stdin)
+		return strings.TrimSpace(string(append(fr.chunk, rest...)))
+	case <-time.After(50 * time.Millisecond):
+		return ""
+	}
+}
+
 func main() {
 	os.Exit(run())
 }
@@ -370,13 +410,8 @@ func run() int {
 	}
 
 	prompts := append([]string(nil), parsed.messages...)
-	if stat, sErr := os.Stdin.Stat(); sErr == nil && (stat.Mode()&os.ModeCharDevice) == 0 {
-		if piped, rErr := io.ReadAll(os.Stdin); rErr == nil {
-			trimmed := strings.TrimSpace(string(piped))
-			if trimmed != "" {
-				prompts = append([]string{trimmed}, prompts...)
-			}
-		}
+	if piped := readPipedStdin(len(prompts) > 0 || len(parsed.fileArgs) > 0); piped != "" {
+		prompts = append([]string{piped}, prompts...)
 	}
 
 	if len(prompts) == 0 && filePrefix == "" && len(fileImages) == 0 {

@@ -348,14 +348,141 @@ func (r *Registry) Stream(ctx context.Context, model Model, transcript Transcrip
 	return driver.Stream(ctx, model, transcript, opts)
 }
 
-// modelsJSONFile matches Pi's <agentDir>/models.json schema.
+// MergeCompat merges base and override Compat structs field-by-field (override wins on non-nil/non-empty).
+func MergeCompat(base, override *Compat) *Compat {
+	if base == nil && override == nil {
+		return nil
+	}
+	var out Compat
+	if base != nil {
+		out = *base
+	}
+	if override != nil {
+		if override.SupportsStore != nil {
+			out.SupportsStore = override.SupportsStore
+		}
+		if override.SupportsDeveloperRole != nil {
+			out.SupportsDeveloperRole = override.SupportsDeveloperRole
+		}
+		if override.SupportsReasoningEffort != nil {
+			out.SupportsReasoningEffort = override.SupportsReasoningEffort
+		}
+		if override.SupportsUsageInStreaming != nil {
+			out.SupportsUsageInStreaming = override.SupportsUsageInStreaming
+		}
+		if override.SupportsFinishReason != nil {
+			out.SupportsFinishReason = override.SupportsFinishReason
+		}
+		if override.MaxTokensField != "" {
+			out.MaxTokensField = override.MaxTokensField
+		}
+		if override.RequiresToolResultName != nil {
+			out.RequiresToolResultName = override.RequiresToolResultName
+		}
+		if override.RequiresAssistantAfterToolResult != nil {
+			out.RequiresAssistantAfterToolResult = override.RequiresAssistantAfterToolResult
+		}
+		if override.RequiresThinkingAsText != nil {
+			out.RequiresThinkingAsText = override.RequiresThinkingAsText
+		}
+		if override.RequiresReasoningContentOnAssistantMessages != nil {
+			out.RequiresReasoningContentOnAssistantMessages = override.RequiresReasoningContentOnAssistantMessages
+		}
+		if override.ThinkingFormat != "" {
+			out.ThinkingFormat = override.ThinkingFormat
+		}
+		if override.SupportsStrictMode != nil {
+			out.SupportsStrictMode = override.SupportsStrictMode
+		}
+		if override.SupportsMidConvoSystemMessages != nil {
+			out.SupportsMidConvoSystemMessages = override.SupportsMidConvoSystemMessages
+		}
+		if override.SupportsMidConvoToolAdditions != nil {
+			out.SupportsMidConvoToolAdditions = override.SupportsMidConvoToolAdditions
+		}
+	}
+	return &out
+}
+
+// StripJSONComments removes UTF-8 BOM, // line comments, /* */ block comments, and trailing commas
+// outside of JSON string literals so JSONC config files parse cleanly with encoding/json.
+func StripJSONComments(input []byte) []byte {
+	s := strings.TrimPrefix(string(input), "\uFEFF")
+	var out strings.Builder
+	out.Grow(len(s))
+
+	inStr := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			out.WriteByte(c)
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			out.WriteByte(c)
+			continue
+		}
+		if c == '/' && i+1 < len(s) {
+			if s[i+1] == '/' {
+				i += 2
+				for i < len(s) && s[i] != '\n' {
+					i++
+				}
+				if i < len(s) {
+					out.WriteByte('\n')
+				}
+				continue
+			}
+			if s[i+1] == '*' {
+				i += 2
+				for i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/') {
+					if s[i] == '\n' {
+						out.WriteByte('\n')
+					}
+					i++
+				}
+				i++ // skip '/'
+				continue
+			}
+		}
+		out.WriteByte(c)
+	}
+	return []byte(out.String())
+}
+
+type modelOverrideJSON struct {
+	Name             string            `json:"name"`
+	Reasoning        *bool             `json:"reasoning"`
+	ThinkingLevelMap map[string]any    `json:"thinkingLevelMap"`
+	Input            []string          `json:"input"`
+	Cost             *ModelCost        `json:"cost"`
+	ContextWindow    int               `json:"contextWindow"`
+	MaxTokens        int               `json:"maxTokens"`
+	Headers          map[string]string `json:"headers"`
+	Compat           *Compat           `json:"compat"`
+}
+
+// modelsJSONFile matches Pi's <agentDir>/models.json schema (including provider-level compat & modelOverrides).
 type modelsJSONFile struct {
 	Providers map[string]struct {
-		BaseURL string            `json:"baseUrl"`
-		API     string            `json:"api"`
-		APIKey  string            `json:"apiKey"`
-		Headers map[string]string `json:"headers"`
-		Models  []struct {
+		Name           string                       `json:"name"`
+		BaseURL        string                       `json:"baseUrl"`
+		API            string                       `json:"api"`
+		APIKey         string                       `json:"apiKey"`
+		AuthHeader     *bool                        `json:"authHeader"`
+		Headers        map[string]string            `json:"headers"`
+		Compat         *Compat                      `json:"compat"`
+		ModelOverrides map[string]modelOverrideJSON `json:"modelOverrides"`
+		Models         []struct {
 			ID               string            `json:"id"`
 			Name             string            `json:"name"`
 			API              string            `json:"api"`
@@ -372,6 +499,54 @@ type modelsJSONFile struct {
 	} `json:"providers"`
 }
 
+func mergeThinkingMap(base, override map[string]any) map[string]any {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(base)+len(override))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range override {
+		out[k] = v
+	}
+	return out
+}
+
+func applyModelOverride(m Model, ov modelOverrideJSON) Model {
+	if ov.Name != "" {
+		m.Name = ov.Name
+	}
+	if ov.Reasoning != nil {
+		m.Reasoning = *ov.Reasoning
+	}
+	if len(ov.ThinkingLevelMap) > 0 {
+		m.ThinkingLevelMap = mergeThinkingMap(m.ThinkingLevelMap, ov.ThinkingLevelMap)
+	}
+	if len(ov.Input) > 0 {
+		m.Input = ov.Input
+	}
+	if ov.Cost != nil {
+		m.Cost = *ov.Cost
+	}
+	if ov.ContextWindow > 0 {
+		m.ContextWindow = ov.ContextWindow
+	}
+	if ov.MaxTokens > 0 {
+		m.MaxTokens = ov.MaxTokens
+	}
+	if len(ov.Headers) > 0 {
+		if m.Headers == nil {
+			m.Headers = make(map[string]string, len(ov.Headers))
+		}
+		for k, v := range ov.Headers {
+			m.Headers[k] = v
+		}
+	}
+	m.Compat = MergeCompat(m.Compat, ov.Compat)
+	return m
+}
+
 // LoadModelsJSON loads custom/override providers from a Pi models.json file.
 func (r *Registry) LoadModelsJSON(path string) error {
 	data, err := os.ReadFile(path)
@@ -382,7 +557,7 @@ func (r *Registry) LoadModelsJSON(path string) error {
 		return err
 	}
 	var parsed modelsJSONFile
-	if err := json.Unmarshal(data, &parsed); err != nil {
+	if err := json.Unmarshal(StripJSONComments(data), &parsed); err != nil {
 		return fmt.Errorf("parsing %s: %w", path, err)
 	}
 	ids := make([]string, 0, len(parsed.Providers))
@@ -410,6 +585,10 @@ func (r *Registry) LoadModelsJSON(path string) error {
 			for _, em := range existing.Models {
 				if baseURL != "" {
 					em.BaseURL = baseURL
+				}
+				em.Compat = MergeCompat(em.Compat, cfg.Compat)
+				if ov, hasOv := cfg.ModelOverrides[em.ID]; hasOv {
+					em = applyModelOverride(em, ov)
 				}
 				existingByID[em.ID] = em
 			}
@@ -451,28 +630,42 @@ func (r *Registry) LoadModelsJSON(path string) error {
 				if mBase == "" {
 					mBase = baseURL
 				}
-				compat := cm.Compat
-				if compat == nil && hasPrev {
-					compat = prev.Compat
-				} else if compat == nil && hasExisting && len(existing.Models) > 0 {
-					compat = existing.Models[0].Compat
+				var baseCompat *Compat
+				if hasPrev {
+					baseCompat = prev.Compat
+				} else if hasExisting && len(existing.Models) > 0 {
+					baseCompat = MergeCompat(existing.Models[0].Compat, cfg.Compat)
+				} else {
+					baseCompat = cfg.Compat
 				}
-				overridden[cm.ID] = true
-				customModels = append(customModels, Model{
+				compat := MergeCompat(baseCompat, cm.Compat)
+
+				var baseMap map[string]any
+				if hasPrev {
+					baseMap = prev.ThinkingLevelMap
+				}
+				tMap := mergeThinkingMap(baseMap, cm.ThinkingLevelMap)
+
+				built := Model{
 					ID:               cm.ID,
 					Name:             cm.Name,
 					API:              mAPI,
 					Provider:         id,
 					BaseURL:          mBase,
 					Reasoning:        cm.Reasoning,
-					ThinkingLevelMap: cm.ThinkingLevelMap,
+					ThinkingLevelMap: tMap,
 					Input:            cm.Input,
 					Cost:             cm.Cost,
 					ContextWindow:    ctxWin,
 					MaxTokens:        maxTok,
 					Headers:          cm.Headers,
 					Compat:           compat,
-				})
+				}
+				if ov, hasOv := cfg.ModelOverrides[cm.ID]; hasOv {
+					built = applyModelOverride(built, ov)
+				}
+				overridden[cm.ID] = true
+				customModels = append(customModels, built)
 			}
 			if hasExisting {
 				for _, em := range existing.Models {
@@ -507,13 +700,25 @@ func (r *Registry) LoadModelsJSON(path string) error {
 		if hasExisting {
 			envKeys = existing.EnvKeys
 		}
+		staticKey := cfg.APIKey
+		if staticKey == "" && hasExisting {
+			staticKey = existing.StaticKey
+		}
+		provName := cfg.Name
+		if provName == "" {
+			if hasExisting && existing.Name != "" {
+				provName = existing.Name
+			} else {
+				provName = id
+			}
+		}
 		r.RegisterProvider(Provider{
 			ID:        id,
-			Name:      id,
+			Name:      provName,
 			BaseURL:   baseURL,
 			API:       api,
 			EnvKeys:   envKeys,
-			StaticKey: cfg.APIKey,
+			StaticKey: staticKey,
 			Headers:   cfg.Headers,
 			Models:    models,
 		})

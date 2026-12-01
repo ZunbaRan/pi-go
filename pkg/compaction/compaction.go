@@ -387,7 +387,8 @@ func computeFileLists(ops FileOperations) Details {
 	for f := range ops.Edited {
 		modSet[f] = true
 	}
-	var readOnly, modified []string
+	readOnly := make([]string, 0)
+	modified := make([]string, 0)
 	for f := range ops.Read {
 		if !modSet[f] {
 			readOnly = append(readOnly, f)

@@ -351,11 +351,20 @@ func (b *Backend) SetModel(model, thinking string) error {
 		return errors.New("agent is offline")
 	}
 	if model != "" {
-		if _, err := rt.SetModel(prov, model); err != nil {
+		targetProv := prov
+		if slash := strings.IndexByte(model, '/'); slash > 0 {
+			if _, hasP := rt.Registry().Provider(model[:slash]); hasP {
+				targetProv = model[:slash]
+				model = model[slash+1:]
+			}
+		}
+		resolved, err := rt.SetModel(targetProv, model)
+		if err != nil {
 			return err
 		}
 		b.mu.Lock()
-		b.cfg.Model = model
+		b.cfg.Provider = resolved.Provider
+		b.cfg.Model = resolved.ID
 		b.mu.Unlock()
 	}
 	if thinking != "" {

@@ -441,6 +441,11 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		env[k] = v
 	}
 
+	userSettings := LoadUserSettings(agentDir, cwd)
+	if opts.SessionDir == "" && userSettings.SessionDir != "" {
+		opts.SessionDir = tools.ResolvePath(userSettings.SessionDir, cwd)
+	}
+
 	sessMgr, err := initSessionManager(cwd, agentDir, opts)
 	if err != nil {
 		return nil, err
@@ -449,7 +454,7 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		_, _ = sessMgr.AppendSessionInfo(strings.TrimSpace(opts.SessionName))
 	}
 
-	compSettings := compaction.DefaultSettings
+	compSettings := userSettings.Compaction
 	if opts.CompactionSettings != nil {
 		compSettings = *opts.CompactionSettings
 	}
@@ -457,7 +462,7 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		compSettings.Enabled = *opts.AutoCompaction
 	}
 
-	retSettings := DefaultRetrySettings
+	retSettings := userSettings.Retry
 	if opts.RetrySettings != nil {
 		retSettings = *opts.RetrySettings
 	}
@@ -478,9 +483,9 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 	}
 	rt.opts.Env = env
 
-	// Resolve initial model & thinking level (CLI flags take precedence over restored session, else default)
+	// Resolve initial model & thinking level (CLI flags -> restored session -> settings.json -> builtin default)
 	restoredCtx := sessMgr.BuildContext()
-	model, thinking, err := rt.resolveInitialModelAndThinking(opts, restoredCtx)
+	model, thinking, err := rt.resolveInitialModelAndThinking(opts, restoredCtx, userSettings)
 	if err != nil {
 		return nil, err
 	}
@@ -515,16 +520,12 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 	// Build system prompt options
 	rt.promptOpts = rt.buildPromptOptions()
 
-	// Build initial transcript messages
+	// Build initial transcript messages (empty slice on fresh sessions so Prompt() emits & persists
+	// the initial structured RoleSystem message in exact Pi v3 JSONL order).
 	activeTools := rt.computeActiveToolsLocked()
 	initMsgs := restoredCtx.Messages
-	if len(initMsgs) == 0 {
-		decls := make([]ai.ToolDeclaration, len(activeTools))
-		for i, tl := range activeTools {
-			decls[i] = tl.Declaration()
-		}
-		sysMsg := CreateStructuredSystemMessage(rt.promptOpts, decls)
-		initMsgs = []ai.Message{sysMsg}
+	if initMsgs == nil {
+		initMsgs = []ai.Message{}
 	}
 
 	streamFn := opts.StreamFn
@@ -544,6 +545,8 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		InitialThinking: thinking,
 		InitialTools:    activeTools,
 		InitialMessages: initMsgs,
+		SteeringMode:    userSettings.SteeringMode,
+		FollowUpMode:    userSettings.FollowUpMode,
 		StreamFn:        streamFn,
 		SessionID:       sessMgr.SessionID(),
 		Env:             env,
@@ -747,59 +750,120 @@ func mergeExtraMCPEntries(base, extra []mcp.ServerEntry) []mcp.ServerEntry {
 	return out
 }
 
-func parseModelSpec(spec string) (provider, modelID string, thinking ai.ThinkingLevel) {
+func splitThinkingSuffix(spec string) (modelPart string, thinking ai.ThinkingLevel) {
 	s := strings.TrimSpace(spec)
 	if s == "" {
-		return "", "", ""
+		return "", ""
 	}
-	// Check optional :<thinking> suffix
 	if colon := strings.LastIndexByte(s, ':'); colon > 0 {
 		cand := ai.ThinkingLevel(s[colon+1:])
-		switch cand {
-		case ai.ThinkingOff, ai.ThinkingMinimal, ai.ThinkingLow, ai.ThinkingMedium, ai.ThinkingHigh, ai.ThinkingXHigh, ai.ThinkingMax:
-			thinking = cand
-			s = s[:colon]
+		if ai.IsValidThinkingLevel(string(cand)) {
+			return s[:colon], cand
 		}
 	}
-	if slash := strings.IndexByte(s, '/'); slash > 0 {
-		return s[:slash], s[slash+1:], thinking
-	}
-	return "", s, thinking
+	return s, ""
 }
 
-func (rt *SessionRuntime) resolveInitialModelAndThinking(opts Options, restored session.SessionContext) (ai.Model, ai.ThinkingLevel, error) {
-	prov := opts.Provider
-	specProv, modelID, specThinking := parseModelSpec(opts.Model)
-	if prov == "" && specProv != "" {
-		prov = specProv
+func (rt *SessionRuntime) lookupModelFlexible(explicitProvider, rawSpec string) (ai.Model, bool) {
+	rawSpec = strings.TrimSpace(rawSpec)
+	if explicitProvider != "" {
+		// 1. Exact (provider, rawSpec) — preserves slash-containing IDs like "deepseek/deepseek-flash"
+		if m, ok := rt.registry.ResolveModel(explicitProvider, rawSpec); ok {
+			return m, true
+		}
+		// 2. Redundant "<provider>/<id>" passed alongside --provider <provider>
+		if strings.HasPrefix(strings.ToLower(rawSpec), strings.ToLower(explicitProvider)+"/") {
+			trimmed := rawSpec[len(explicitProvider)+1:]
+			if m, ok := rt.registry.ResolveModel(explicitProvider, trimmed); ok {
+				return m, true
+			}
+		}
+		// 3. Case-insensitive / substring fallback within explicitProvider
+		for _, m := range rt.registry.AllModels() {
+			if strings.EqualFold(m.Provider, explicitProvider) && strings.EqualFold(m.ID, rawSpec) {
+				return m, true
+			}
+		}
+		for _, m := range rt.registry.AllModels() {
+			if strings.EqualFold(m.Provider, explicitProvider) && strings.Contains(strings.ToLower(m.ID), strings.ToLower(rawSpec)) {
+				return m, true
+			}
+		}
+		return ai.Model{}, false
 	}
+
+	if rawSpec == "" {
+		return ai.Model{}, false
+	}
+	// When no explicit --provider is given:
+	// 1. Check "<provider>/<rest>" if <provider> is a registered provider ID
+	if slash := strings.IndexByte(rawSpec, '/'); slash > 0 {
+		candProv := rawSpec[:slash]
+		candID := rawSpec[slash+1:]
+		if _, hasProv := rt.registry.Provider(candProv); hasProv {
+			if m, ok := rt.registry.ResolveModel(candProv, candID); ok {
+				return m, true
+			}
+		}
+	}
+	// 2. Exact model ID across all providers (including slash IDs like "deepseek/deepseek-flash")
+	if m, ok := rt.registry.ResolveModel("", rawSpec); ok {
+		return m, true
+	}
+	// 3. Case-insensitive / substring fallback across all providers
+	for _, m := range rt.registry.AllModels() {
+		if strings.EqualFold(m.ID, rawSpec) || strings.EqualFold(m.Provider+"/"+m.ID, rawSpec) {
+			return m, true
+		}
+	}
+	for _, m := range rt.registry.AllModels() {
+		if strings.Contains(strings.ToLower(m.ID), strings.ToLower(rawSpec)) {
+			return m, true
+		}
+	}
+	return ai.Model{}, false
+}
+
+func hasThinkingEntry(entries []session.Entry) bool {
+	for _, e := range entries {
+		if e.Type == session.EntryTypeThinkingLevelChange {
+			return true
+		}
+	}
+	return false
+}
+
+func (rt *SessionRuntime) resolveInitialModelAndThinking(opts Options, restored session.SessionContext, userSettings UserSettings) (ai.Model, ai.ThinkingLevel, error) {
+	rawSpec, specThinking := splitThinkingSuffix(opts.Model)
 	thinking := opts.ThinkingLevel
 	if thinking == "" && specThinking != "" {
 		thinking = specThinking
 	}
-	if thinking == "" && restored.ThinkingLevel != "" {
+	if thinking == "" && (hasThinkingEntry(rt.sessionMgr.GetBranch("")) || len(restored.Messages) > 0) && restored.ThinkingLevel != "" {
 		thinking = ai.ThinkingLevel(restored.ThinkingLevel)
+	}
+	if thinking == "" && userSettings.DefaultThinkingLevel != "" {
+		thinking = userSettings.DefaultThinkingLevel
 	}
 	if thinking == "" {
 		thinking = ai.ThinkingOff
 	}
 
-	if prov != "" || modelID != "" {
-		if m, ok := rt.registry.ResolveModel(prov, modelID); ok {
+	if opts.Provider != "" || rawSpec != "" {
+		if m, ok := rt.lookupModelFlexible(opts.Provider, rawSpec); ok {
 			return m, clampThinkingForModel(m, thinking), nil
 		}
-		// Fuzzy / case-insensitive ID match fallback
-		for _, m := range rt.registry.AllModels() {
-			if (prov == "" || strings.EqualFold(m.Provider, prov)) &&
-				(strings.EqualFold(m.ID, modelID) || strings.Contains(strings.ToLower(m.ID), strings.ToLower(modelID))) {
-				return m, clampThinkingForModel(m, thinking), nil
-			}
-		}
-		return ai.Model{}, "", fmt.Errorf("model not found: %s/%s", prov, modelID)
+		return ai.Model{}, "", fmt.Errorf("model not found: %s/%s", opts.Provider, rawSpec)
 	}
 
 	if restored.Model != nil {
-		if m, ok := rt.registry.ResolveModel(restored.Model.Provider, restored.Model.ModelID); ok {
+		if m, ok := rt.lookupModelFlexible(restored.Model.Provider, restored.Model.ModelID); ok {
+			return m, clampThinkingForModel(m, thinking), nil
+		}
+	}
+
+	if userSettings.DefaultProvider != "" || userSettings.DefaultModel != "" {
+		if m, ok := rt.lookupModelFlexible(userSettings.DefaultProvider, userSettings.DefaultModel); ok {
 			return m, clampThinkingForModel(m, thinking), nil
 		}
 	}
@@ -816,13 +880,7 @@ func (rt *SessionRuntime) resolveInitialModelAndThinking(opts Options, restored 
 }
 
 func clampThinkingForModel(m ai.Model, lvl ai.ThinkingLevel) ai.ThinkingLevel {
-	if !m.Reasoning {
-		return ai.ThinkingOff
-	}
-	if lvl == "" {
-		return ai.ThinkingOff
-	}
-	return lvl
+	return ai.ClampThinkingLevel(m, lvl)
 }
 
 func matchesToolFilter(name string, patterns []string) bool {
@@ -1196,15 +1254,21 @@ func (rt *SessionRuntime) WaitForIdle(ctx context.Context) error {
 }
 
 func makeUserMessage(text string, images []ai.ContentBlock) ai.Message {
-	if len(images) == 0 {
-		return ai.NewUserTextMessage(text)
-	}
 	blocks := make([]ai.ContentBlock, 0, 1+len(images))
-	if text != "" {
+	if text != "" || len(images) == 0 {
 		blocks = append(blocks, ai.TextBlock(text))
 	}
 	blocks = append(blocks, images...)
 	return ai.NewUserBlocksMessage(blocks)
+}
+
+func hasSystemMessage(msgs []ai.Message) bool {
+	for _, m := range msgs {
+		if m.Role == ai.RoleSystem {
+			return true
+		}
+	}
+	return false
 }
 
 // Prompt sends a user prompt (or queues it when StreamingBehavior is set while streaming).
@@ -1264,16 +1328,15 @@ func (rt *SessionRuntime) Prompt(ctx context.Context, text string, opts PromptOp
 		})
 	}()
 
-	// Ensure initial system message is persisted before the first user message
-	if len(rt.sessionMgr.Entries()) == 0 {
-		msgs := rt.agent.Messages()
-		if len(msgs) > 0 && msgs[0].Role == ai.RoleSystem {
-			_, _ = rt.sessionMgr.AppendMessage(msgs[0])
-		}
-	}
-
 	userMsg := makeUserMessage(text, opts.Images)
-	_, err := rt.agent.Prompt(outerCtx, userMsg)
+	var prompts []ai.Message
+	if !hasSystemMessage(rt.agent.Messages()) {
+		sysMsg := CreateStructuredSystemMessage(rt.promptOpts, nil)
+		prompts = []ai.Message{sysMsg, userMsg}
+	} else {
+		prompts = []ai.Message{userMsg}
+	}
+	_, err := rt.agent.Prompt(outerCtx, prompts...)
 	if err != nil {
 		if outerCtx.Err() != nil || rt.abortRequested.Load() {
 			aborted = true
@@ -1653,14 +1716,7 @@ func (rt *SessionRuntime) Fork(ctx context.Context, entryID string, atLeaf bool)
 }
 
 func (rt *SessionRuntime) resetAgentTranscript() {
-	activeTools := rt.agent.Tools()
-	decls := make([]ai.ToolDeclaration, len(activeTools))
-	for i, tl := range activeTools {
-		decls[i] = tl.Declaration()
-	}
-	sysMsg := CreateStructuredSystemMessage(rt.promptOpts, decls)
 	rt.agent.Reset()
-	rt.agent.ReplaceMessages([]ai.Message{sysMsg})
 	m := rt.agent.Model()
 	if m.ID != "" {
 		_, _ = rt.sessionMgr.AppendModelChange(m.Provider, m.ID)
@@ -1673,7 +1729,7 @@ func (rt *SessionRuntime) resetAgentTranscript() {
 
 // SetModel switches the active model and records a model_change entry.
 func (rt *SessionRuntime) SetModel(provider, modelID string) (ai.Model, error) {
-	m, ok := rt.registry.ResolveModel(provider, modelID)
+	m, ok := rt.lookupModelFlexible(provider, modelID)
 	if !ok {
 		return ai.Model{}, fmt.Errorf("Model not found: %s/%s", provider, modelID)
 	}
@@ -1734,17 +1790,7 @@ func (rt *SessionRuntime) SetThinkingLevel(lvl ai.ThinkingLevel) {
 
 // GetAvailableThinkingLevels returns supported thinking levels for the active model.
 func (rt *SessionRuntime) GetAvailableThinkingLevels() []ai.ThinkingLevel {
-	m := rt.agent.Model()
-	if !m.Reasoning {
-		return []ai.ThinkingLevel{ai.ThinkingOff}
-	}
-	return []ai.ThinkingLevel{
-		ai.ThinkingOff,
-		ai.ThinkingMinimal,
-		ai.ThinkingLow,
-		ai.ThinkingMedium,
-		ai.ThinkingHigh,
-	}
+	return ai.AvailableThinkingLevels(rt.agent.Model())
 }
 
 // CycleThinkingLevel cycles through available thinking levels for the active model.

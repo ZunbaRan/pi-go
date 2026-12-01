@@ -13,9 +13,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"pi-go/pkg/ai"
@@ -30,11 +32,41 @@ type Driver struct {
 	UserAgent string
 }
 
-// New creates a new OpenAI Chat Completions driver.
+const defaultSSEIdleTimeout = 90 * time.Second
+
+// New creates a new OpenAI Chat Completions driver with production-hardened transport timeouts.
 func New() *Driver {
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: 90 * time.Second,
+	}
 	return &Driver{
+		Client:    &http.Client{Transport: transport},
 		UserAgent: "pi-go/1.7.0",
 	}
+}
+
+type idleWatchdogReader struct {
+	r       io.Reader
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func (w *idleWatchdogReader) Read(p []byte) (int, error) {
+	n, err := w.r.Read(p)
+	if n > 0 {
+		w.timer.Reset(w.timeout)
+	}
+	return n, err
 }
 
 // API returns "openai-completions".
@@ -58,25 +90,34 @@ type resolvedCompat struct {
 }
 
 func resolveCompat(m ai.Model) resolvedCompat {
-	prov := m.Provider
+	prov := strings.ToLower(m.Provider)
 	base := strings.ToLower(m.BaseURL)
+	idLow := strings.ToLower(m.ID)
+
 	isDeepSeek := prov == "deepseek" || strings.Contains(base, "deepseek.com")
 	isZai := prov == "zai" || prov == "zai-coding-cn" || strings.Contains(base, "api.z.ai") || strings.Contains(base, "open.bigmodel.cn")
 	isOpenRouter := prov == "openrouter" || strings.Contains(base, "openrouter.ai")
 	isMoonshot := prov == "moonshotai" || prov == "moonshotai-cn" || strings.Contains(base, "api.moonshot.")
-	isNonStandard := isDeepSeek || isZai || isMoonshot || isOpenRouter
+	isDashScope := prov == "dashscope" || strings.Contains(base, "dashscope.aliyuncs.com")
+	isTogether := prov == "together" || strings.Contains(base, "together.ai") || strings.Contains(base, "together.xyz")
+	isGrok := prov == "xai" || strings.Contains(base, "api.x.ai")
+	isNvidia := prov == "nvidia" || strings.Contains(base, "api.nvidia.com")
+	isOpenAINative := prov == "openai" || prov == "azure" || strings.Contains(base, "api.openai.com") || strings.Contains(base, ".openai.azure.com")
+	isOpenRouterDevRole := isOpenRouter && (strings.HasPrefix(idLow, "anthropic/") || strings.HasPrefix(idLow, "openai/"))
+
+	isNonStandard := isDeepSeek || isZai || isMoonshot || isOpenRouter || isDashScope || isTogether || isGrok || isNvidia || !isOpenAINative
 
 	c := resolvedCompat{
-		supportsStore:                               !isNonStandard,
-		supportsDeveloperRole:                       !isNonStandard,
-		supportsReasoningEffort:                     !isZai && !isMoonshot,
+		supportsStore:                               isOpenAINative,
+		supportsDeveloperRole:                       isOpenAINative || isOpenRouterDevRole,
+		supportsReasoningEffort:                     !isZai && !isMoonshot && !isTogether && !isGrok && !isNvidia,
 		supportsUsageInStreaming:                    true,
 		supportsFinishReason:                        true,
 		maxTokensField:                              "max_completion_tokens",
-		requiresReasoningContentOnAssistantMessages: isDeepSeek,
+		requiresReasoningContentOnAssistantMessages: isDeepSeek || (!isOpenRouter && (strings.Contains(idLow, "deepseek") || strings.Contains(idLow, "kimi"))),
 		thinkingFormat:                              "openai",
 	}
-	if isDeepSeek || isMoonshot || isZai {
+	if isNonStandard && !isOpenAINative && !isOpenRouter {
 		c.maxTokensField = "max_tokens"
 	}
 	switch {
@@ -84,6 +125,8 @@ func resolveCompat(m ai.Model) resolvedCompat {
 		c.thinkingFormat = "deepseek"
 	case isZai:
 		c.thinkingFormat = "zai"
+	case isTogether:
+		c.thinkingFormat = "together"
 	case isOpenRouter:
 		c.thinkingFormat = "openrouter"
 	}
@@ -205,12 +248,32 @@ func (d *Driver) Stream(ctx context.Context, model ai.Model, transcript ai.Trans
 			httpClient = http.DefaultClient
 		}
 
-		resp, err := d.doWithRetry(ctx, httpClient, endpoint, apiKey, model, opts, bodyBytes)
+		idleTimeout := opts.Timeout
+		if idleTimeout <= 0 {
+			idleTimeout = defaultSSEIdleTimeout
+		}
+		reqCtx, cancelIdle := context.WithCancel(ctx)
+		var idleTripped atomic.Bool
+		idleTimer := time.AfterFunc(idleTimeout, func() {
+			idleTripped.Store(true)
+			cancelIdle()
+		})
+		defer func() {
+			idleTimer.Stop()
+			cancelIdle()
+		}()
+
+		resp, err := d.doWithRetry(reqCtx, httpClient, endpoint, apiKey, model, opts, bodyBytes)
 		if err != nil {
+			if idleTripped.Load() && ctx.Err() == nil {
+				failStream(fmt.Errorf("%s stream request timed out after %s", model.Provider, idleTimeout))
+				return
+			}
 			failStream(err)
 			return
 		}
 		defer resp.Body.Close()
+		idleTimer.Reset(idleTimeout)
 
 		startSnap := output.Clone()
 		stream.Push(ai.AssistantMessageEvent{
@@ -218,7 +281,16 @@ func (d *Driver) Stream(ctx context.Context, model ai.Model, transcript ai.Trans
 			Partial: &startSnap,
 		})
 
-		if err := consumeSSEStream(ctx, resp.Body, model, compat, &output, stream); err != nil {
+		watchedBody := &idleWatchdogReader{
+			r:       resp.Body,
+			timer:   idleTimer,
+			timeout: idleTimeout,
+		}
+		if err := consumeSSEStream(reqCtx, watchedBody, model, compat, &output, stream); err != nil {
+			if idleTripped.Load() && ctx.Err() == nil {
+				failStream(fmt.Errorf("%s SSE stream idle timeout after %s", model.Provider, idleTimeout))
+				return
+			}
 			failStream(err)
 			return
 		}
@@ -486,18 +558,62 @@ func buildRequestPayload(model ai.Model, transcript ai.TranscriptContext, opts a
 		case "zai":
 			if hasReasoning {
 				params["thinking"] = map[string]any{"type": "enabled", "clear_thinking": false}
+				if compat.supportsReasoningEffort {
+					if effort := mappedThinkingEffort(model, clamped); effort != "" {
+						params["reasoning_effort"] = effort
+					}
+				}
 			} else {
 				params["thinking"] = map[string]any{"type": "disabled"}
+			}
+		case "qwen":
+			params["enable_thinking"] = hasReasoning
+			if hasReasoning && compat.supportsReasoningEffort {
+				if effort := mappedThinkingEffort(model, clamped); effort != "" {
+					params["reasoning_effort"] = effort
+				}
+			}
+		case "qwen-chat-template":
+			params["chat_template_kwargs"] = map[string]any{
+				"enable_thinking":   hasReasoning,
+				"preserve_thinking": true,
+			}
+		case "together":
+			params["reasoning"] = map[string]any{"enabled": hasReasoning}
+			if hasReasoning && compat.supportsReasoningEffort {
+				if effort := mappedThinkingEffort(model, clamped); effort != "" {
+					params["reasoning_effort"] = effort
+				}
+			}
+		case "string-thinking":
+			if hasReasoning {
+				params["thinking"] = mappedThinkingEffort(model, clamped)
+			} else if v, exists := model.ThinkingLevelMap["off"]; !exists || v != nil {
+				if s, ok := v.(string); ok && s != "" {
+					params["thinking"] = s
+				} else {
+					params["thinking"] = "none"
+				}
 			}
 		case "openrouter":
 			if hasReasoning {
 				params["reasoning"] = map[string]any{"effort": mappedThinkingEffort(model, clamped)}
-			} else {
-				params["reasoning"] = map[string]any{"effort": "none"}
+			} else if v, exists := model.ThinkingLevelMap["off"]; !exists || v != nil {
+				if s, ok := v.(string); ok && s != "" {
+					params["reasoning"] = map[string]any{"effort": s}
+				} else {
+					params["reasoning"] = map[string]any{"effort": "none"}
+				}
 			}
 		default:
 			if hasReasoning && compat.supportsReasoningEffort {
-				params["reasoning_effort"] = mappedThinkingEffort(model, clamped)
+				if effort := mappedThinkingEffort(model, clamped); effort != "" {
+					params["reasoning_effort"] = effort
+				}
+			} else if !hasReasoning && compat.supportsReasoningEffort && model.ThinkingLevelMap != nil {
+				if offStr, ok := model.ThinkingLevelMap["off"].(string); ok && offStr != "" {
+					params["reasoning_effort"] = offStr
+				}
 			}
 		}
 	}

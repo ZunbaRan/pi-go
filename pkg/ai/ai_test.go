@@ -201,3 +201,75 @@ func TestModelsJSONAndOverflowDetection(t *testing.T) {
 		t.Error("plugin_request_too_large should NOT match context overflow")
 	}
 }
+
+func TestProviderLevelCompatJSONCAndOffThinkingMapping(t *testing.T) {
+	var captured map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	modelsPath := filepath.Join(dir, "models.json")
+	jsonc := fmt.Sprintf("\uFEFF"+`{
+  // Provider-level compat & slash model ID test
+  "providers": {
+    "dashscope": {
+      "baseUrl": %q,
+      "api": "openai-completions",
+      "apiKey": "sk-dash",
+      /* Ensure developer role is disabled at provider level */
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": true
+      },
+      "models": [
+        {
+          "id": "deepseek/deepseek-flash",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "none",
+            "low": "low",
+            "high": "high",
+            "xhigh": "xhigh"
+          }
+        }
+      ]
+    }
+  }
+}`, srv.URL)
+	if err := os.WriteFile(modelsPath, []byte(jsonc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := deepseek.NewDefaultRegistry()
+	if err := reg.LoadModelsJSON(modelsPath); err != nil {
+		t.Fatalf("LoadModelsJSON with JSONC failed: %v", err)
+	}
+	m, ok := reg.ResolveModel("dashscope", "deepseek/deepseek-flash")
+	if !ok {
+		t.Fatal("failed to resolve slash model ID")
+	}
+	if got := ai.ClampThinkingLevel(m, ai.ThinkingXHigh); got != ai.ThinkingXHigh {
+		t.Errorf("ClampThinkingLevel(xhigh) = %q, want xhigh", got)
+	}
+
+	tx := ai.NormalizeContext("System rule.", nil, []ai.Message{ai.NewUserTextMessage("hi")})
+	res := reg.Stream(context.Background(), m, tx, ai.StreamOptions{Reasoning: ai.ThinkingOff}).Result()
+	if res.StopReason != ai.StopComplete {
+		t.Fatalf("unexpected StopReason %q: %s", res.StopReason, res.ErrorMessage)
+	}
+
+	// Verify system role (never "developer") and reasoning_effort: "none" when ThinkingOff!
+	msgs, _ := captured["messages"].([]any)
+	firstMsg, _ := msgs[0].(map[string]any)
+	if firstMsg["role"] != "system" {
+		t.Errorf("instruction role = %#v, want \"system\"", firstMsg["role"])
+	}
+	if captured["reasoning_effort"] != "none" {
+		t.Errorf("reasoning_effort on ThinkingOff = %#v, want \"none\"", captured["reasoning_effort"])
+	}
+}

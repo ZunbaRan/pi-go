@@ -90,7 +90,7 @@ func New(opts Options) *Agent {
 	}
 
 	var initMsgs []ai.Message
-	if len(opts.InitialMessages) > 0 {
+	if opts.InitialMessages != nil {
 		initMsgs = make([]ai.Message, len(opts.InitialMessages))
 		for i, m := range opts.InitialMessages {
 			initMsgs[i] = m.Clone()
