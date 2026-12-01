@@ -405,33 +405,60 @@ func (r *Registry) LoadModelsJSON(path string) error {
 			baseURL = existing.BaseURL
 		}
 		var models []Model
-		if hasExisting && len(cfg.Models) == 0 {
-			models = append([]Model(nil), existing.Models...)
-			if baseURL != "" {
-				for i := range models {
-					models[i].BaseURL = baseURL
+		existingByID := make(map[string]Model)
+		if hasExisting {
+			for _, em := range existing.Models {
+				if baseURL != "" {
+					em.BaseURL = baseURL
 				}
+				existingByID[em.ID] = em
+			}
+		}
+		if hasExisting && len(cfg.Models) == 0 {
+			for _, em := range existing.Models {
+				models = append(models, existingByID[em.ID])
 			}
 		} else {
-			models = make([]Model, 0, len(cfg.Models))
+			overridden := make(map[string]bool, len(cfg.Models))
+			customModels := make([]Model, 0, len(cfg.Models))
 			for _, cm := range cfg.Models {
+				prev, hasPrev := existingByID[cm.ID]
 				ctxWin := cm.ContextWindow
 				if ctxWin <= 0 {
-					ctxWin = 128000
+					if hasPrev && prev.ContextWindow > 0 {
+						ctxWin = prev.ContextWindow
+					} else {
+						ctxWin = 128000
+					}
 				}
 				maxTok := cm.MaxTokens
 				if maxTok <= 0 {
-					maxTok = 16384
+					if hasPrev && prev.MaxTokens > 0 {
+						maxTok = prev.MaxTokens
+					} else {
+						maxTok = 16384
+					}
 				}
 				mAPI := cm.API
 				if mAPI == "" {
-					mAPI = api
+					if hasPrev && prev.API != "" {
+						mAPI = prev.API
+					} else {
+						mAPI = api
+					}
 				}
 				mBase := cm.BaseURL
 				if mBase == "" {
 					mBase = baseURL
 				}
-				models = append(models, Model{
+				compat := cm.Compat
+				if compat == nil && hasPrev {
+					compat = prev.Compat
+				} else if compat == nil && hasExisting && len(existing.Models) > 0 {
+					compat = existing.Models[0].Compat
+				}
+				overridden[cm.ID] = true
+				customModels = append(customModels, Model{
 					ID:               cm.ID,
 					Name:             cm.Name,
 					API:              mAPI,
@@ -444,8 +471,36 @@ func (r *Registry) LoadModelsJSON(path string) error {
 					ContextWindow:    ctxWin,
 					MaxTokens:        maxTok,
 					Headers:          cm.Headers,
-					Compat:           cm.Compat,
+					Compat:           compat,
 				})
+			}
+			if hasExisting {
+				for _, em := range existing.Models {
+					if overridden[em.ID] {
+						for _, cust := range customModels {
+							if cust.ID == em.ID {
+								models = append(models, cust)
+								break
+							}
+						}
+					} else {
+						models = append(models, existingByID[em.ID])
+					}
+				}
+				for _, cust := range customModels {
+					already := false
+					for _, em := range existing.Models {
+						if em.ID == cust.ID {
+							already = true
+							break
+						}
+					}
+					if !already {
+						models = append(models, cust)
+					}
+				}
+			} else {
+				models = customModels
 			}
 		}
 		var envKeys []string
