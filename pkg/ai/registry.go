@@ -1,0 +1,467 @@
+package ai
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"sort"
+	"strings"
+	"sync"
+)
+
+// APIDriver implements a wire protocol (e.g. "openai-completions", and future
+// "anthropic-messages", "openai-responses", "google-generative-ai", etc.).
+type APIDriver interface {
+	API() string
+	Stream(ctx context.Context, model Model, transcript TranscriptContext, opts StreamOptions) *EventStream
+}
+
+// Provider defines a pluggable model provider (e.g. "deepseek", or custom entries from models.json).
+type Provider struct {
+	ID         string
+	Name       string
+	BaseURL    string
+	API        string
+	EnvKeys    []string          // Environment variable names checked in order (e.g. ["DEEPSEEK_API_KEY"])
+	StaticKey  string            // Optional literal/resolved key from models.json
+	Headers    map[string]string // Optional provider-level headers
+	Models     []Model
+	ResolveKey func(env map[string]string) string
+}
+
+// APIKey resolves the API key for this provider from opts, env map, or os.Getenv.
+func (p *Provider) APIKey(explicit string, env map[string]string) string {
+	if explicit != "" {
+		return explicit
+	}
+	if p.ResolveKey != nil {
+		if k := p.ResolveKey(env); k != "" {
+			return k
+		}
+	}
+	for _, name := range p.EnvKeys {
+		if v := lookupEnv(name, env); v != "" {
+			return v
+		}
+	}
+	if p.StaticKey != "" {
+		return ResolveConfigValue(p.StaticKey, env)
+	}
+	return ""
+}
+
+func lookupEnv(key string, env map[string]string) string {
+	if env != nil {
+		if v, ok := env[key]; ok && v != "" {
+			return v
+		}
+	}
+	return os.Getenv(key)
+}
+
+// ResolveConfigValue resolves Pi config values:
+// - "!command" executes a shell command and trims stdout
+// - "${VAR}" expands environment variables inline
+// - "UPPER_SNAKE_NAME" checks env first, else returns literal value.
+func ResolveConfigValue(raw string, env map[string]string) string {
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(raw, "!") && len(raw) > 1 {
+		cmd := exec.Command("sh", "-c", raw[1:])
+		if len(env) > 0 {
+			cmd.Env = os.Environ()
+			for k, v := range env {
+				cmd.Env = append(cmd.Env, k+"="+v)
+			}
+		}
+		out, err := cmd.Output()
+		if err == nil {
+			return strings.TrimSpace(string(out))
+		}
+		return ""
+	}
+	if strings.Contains(raw, "${") {
+		return ExpandEnvPlaceholders(raw, env)
+	}
+	if isEnvVarName(raw) {
+		if v := lookupEnv(raw, env); v != "" {
+			return v
+		}
+	}
+	return raw
+}
+
+// ExpandEnvPlaceholders expands ${VAR} placeholders using env and os.Getenv.
+func ExpandEnvPlaceholders(s string, env map[string]string) string {
+	var out strings.Builder
+	for i := 0; i < len(s); {
+		idx := strings.Index(s[i:], "${")
+		if idx < 0 {
+			out.WriteString(s[i:])
+			break
+		}
+		out.WriteString(s[i : i+idx])
+		start := i + idx + 2
+		end := strings.IndexByte(s[start:], '}')
+		if end < 0 {
+			out.WriteString(s[i+idx:])
+			break
+		}
+		varName := s[start : start+end]
+		out.WriteString(lookupEnv(varName, env))
+		i = start + end + 1
+	}
+	return out.String()
+}
+
+func isEnvVarName(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9' && i > 0) || c == '_') {
+			return false
+		}
+	}
+	return strings.Contains(s, "_")
+}
+
+// Registry manages registered APIDrivers and Providers.
+type Registry struct {
+	mu        sync.RWMutex
+	drivers   map[string]APIDriver
+	providers map[string]*Provider
+	order     []string
+}
+
+// NewRegistry creates an empty Registry.
+func NewRegistry() *Registry {
+	return &Registry{
+		drivers:   make(map[string]APIDriver),
+		providers: make(map[string]*Provider),
+	}
+}
+
+// Clone creates an independent copy of r so per-session models.json overrides
+// never pollute global state.
+func (r *Registry) Clone() *Registry {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	cp := NewRegistry()
+	for k, d := range r.drivers {
+		cp.drivers[k] = d
+	}
+	for _, id := range r.order {
+		if p, ok := r.providers[id]; ok {
+			pCopy := *p
+			pCopy.EnvKeys = append([]string(nil), p.EnvKeys...)
+			pCopy.Models = append([]Model(nil), p.Models...)
+			if p.Headers != nil {
+				pCopy.Headers = make(map[string]string, len(p.Headers))
+				for hk, hv := range p.Headers {
+					pCopy.Headers[hk] = hv
+				}
+			}
+			cp.providers[id] = &pCopy
+			cp.order = append(cp.order, id)
+		}
+	}
+	return cp
+}
+
+// RegisterAPIDriver registers or replaces a protocol driver.
+func (r *Registry) RegisterAPIDriver(d APIDriver) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.drivers[d.API()] = d
+}
+
+// RegisterProvider registers or replaces a model provider plugin.
+func (r *Registry) RegisterProvider(p Provider) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	normModels := make([]Model, len(p.Models))
+	for i, m := range p.Models {
+		if m.Provider == "" {
+			m.Provider = p.ID
+		}
+		if m.API == "" {
+			m.API = p.API
+		}
+		if m.BaseURL == "" {
+			m.BaseURL = p.BaseURL
+		}
+		if m.Name == "" {
+			m.Name = m.ID
+		}
+		if len(m.Input) == 0 {
+			m.Input = []string{"text"}
+		}
+		normModels[i] = m
+	}
+	p.Models = normModels
+	if _, exists := r.providers[p.ID]; !exists {
+		r.order = append(r.order, p.ID)
+	}
+	cp := p
+	r.providers[p.ID] = &cp
+}
+
+// Provider returns a registered provider by ID.
+func (r *Registry) Provider(id string) (*Provider, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	p, ok := r.providers[id]
+	if !ok {
+		return nil, false
+	}
+	cp := *p
+	return &cp, true
+}
+
+// ResolveModel looks up (provider, modelID); if provider is empty, searches all providers.
+func (r *Registry) ResolveModel(providerID, modelID string) (Model, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if providerID != "" {
+		p, ok := r.providers[providerID]
+		if !ok {
+			return Model{}, false
+		}
+		if modelID == "" && len(p.Models) > 0 {
+			return p.Models[0], true
+		}
+		for _, m := range p.Models {
+			if m.ID == modelID {
+				return m, true
+			}
+		}
+		return Model{}, false
+	}
+	for _, id := range r.order {
+		p := r.providers[id]
+		if modelID == "" && len(p.Models) > 0 {
+			return p.Models[0], true
+		}
+		for _, m := range p.Models {
+			if m.ID == modelID {
+				return m, true
+			}
+		}
+	}
+	return Model{}, false
+}
+
+// AllModels returns all models across registered providers in deterministic order.
+func (r *Registry) AllModels() []Model {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []Model
+	for _, id := range r.order {
+		if p, ok := r.providers[id]; ok {
+			out = append(out, p.Models...)
+		}
+	}
+	return out
+}
+
+// AvailableModels returns models whose provider has a configured API key (or StaticKey).
+func (r *Registry) AvailableModels(env map[string]string) []Model {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []Model
+	for _, id := range r.order {
+		p, ok := r.providers[id]
+		if !ok {
+			continue
+		}
+		if p.APIKey("", env) != "" || len(p.Headers) > 0 {
+			out = append(out, p.Models...)
+		}
+	}
+	if len(out) == 0 {
+		// Fall back to all registered models when running before key setup so get_state / set_model work.
+		for _, id := range r.order {
+			if p, ok := r.providers[id]; ok {
+				out = append(out, p.Models...)
+			}
+		}
+	}
+	return out
+}
+
+// ResolveAPIKey resolves the API key for providerID.
+func (r *Registry) ResolveAPIKey(providerID, explicit string, env map[string]string) string {
+	r.mu.RLock()
+	p, ok := r.providers[providerID]
+	r.mu.RUnlock()
+	if !ok {
+		return explicit
+	}
+	return p.APIKey(explicit, env)
+}
+
+// Stream dispatches a model stream request through the registered APIDriver.
+func (r *Registry) Stream(ctx context.Context, model Model, transcript TranscriptContext, opts StreamOptions) *EventStream {
+	r.mu.RLock()
+	driver, ok := r.drivers[model.API]
+	prov := r.providers[model.Provider]
+	r.mu.RUnlock()
+
+	if !ok {
+		s := NewEventStream(4)
+		errMsg := Message{
+			Role:            RoleAssistant,
+			Content:         []ContentBlock{},
+			ContentIsBlocks: true,
+			API:             model.API,
+			Provider:        model.Provider,
+			Model:           model.ID,
+			StopReason:      StopError,
+			ErrorMessage:    fmt.Sprintf("No API driver registered for %q", model.API),
+			Timestamp:       NowMillis(),
+		}
+		s.Push(AssistantMessageEvent{Type: AssistantEventError, Reason: StopError, Error: &errMsg})
+		s.End(&errMsg)
+		return s
+	}
+
+	if prov != nil {
+		if opts.APIKey == "" {
+			opts.APIKey = prov.APIKey("", opts.Env)
+		}
+		if len(prov.Headers) > 0 {
+			merged := make(map[string]string, len(prov.Headers)+len(opts.Headers))
+			for k, v := range prov.Headers {
+				merged[k] = ExpandEnvPlaceholders(v, opts.Env)
+			}
+			for k, v := range opts.Headers {
+				merged[k] = v
+			}
+			opts.Headers = merged
+		}
+	}
+	return driver.Stream(ctx, model, transcript, opts)
+}
+
+// modelsJSONFile matches Pi's <agentDir>/models.json schema.
+type modelsJSONFile struct {
+	Providers map[string]struct {
+		BaseURL string            `json:"baseUrl"`
+		API     string            `json:"api"`
+		APIKey  string            `json:"apiKey"`
+		Headers map[string]string `json:"headers"`
+		Models  []struct {
+			ID               string            `json:"id"`
+			Name             string            `json:"name"`
+			API              string            `json:"api"`
+			BaseURL          string            `json:"baseUrl"`
+			Reasoning        bool              `json:"reasoning"`
+			ThinkingLevelMap map[string]any    `json:"thinkingLevelMap"`
+			Input            []string          `json:"input"`
+			Cost             ModelCost         `json:"cost"`
+			ContextWindow    int               `json:"contextWindow"`
+			MaxTokens        int               `json:"maxTokens"`
+			Headers          map[string]string `json:"headers"`
+			Compat           *Compat           `json:"compat"`
+		} `json:"models"`
+	} `json:"providers"`
+}
+
+// LoadModelsJSON loads custom/override providers from a Pi models.json file.
+func (r *Registry) LoadModelsJSON(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var parsed modelsJSONFile
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return fmt.Errorf("parsing %s: %w", path, err)
+	}
+	ids := make([]string, 0, len(parsed.Providers))
+	for id := range parsed.Providers {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		cfg := parsed.Providers[id]
+		existing, hasExisting := r.Provider(id)
+		api := cfg.API
+		if api == "" && hasExisting {
+			api = existing.API
+		}
+		if api == "" {
+			api = "openai-completions"
+		}
+		baseURL := cfg.BaseURL
+		if baseURL == "" && hasExisting {
+			baseURL = existing.BaseURL
+		}
+		var models []Model
+		if hasExisting && len(cfg.Models) == 0 {
+			models = append([]Model(nil), existing.Models...)
+			if baseURL != "" {
+				for i := range models {
+					models[i].BaseURL = baseURL
+				}
+			}
+		} else {
+			models = make([]Model, 0, len(cfg.Models))
+			for _, cm := range cfg.Models {
+				ctxWin := cm.ContextWindow
+				if ctxWin <= 0 {
+					ctxWin = 128000
+				}
+				maxTok := cm.MaxTokens
+				if maxTok <= 0 {
+					maxTok = 16384
+				}
+				mAPI := cm.API
+				if mAPI == "" {
+					mAPI = api
+				}
+				mBase := cm.BaseURL
+				if mBase == "" {
+					mBase = baseURL
+				}
+				models = append(models, Model{
+					ID:               cm.ID,
+					Name:             cm.Name,
+					API:              mAPI,
+					Provider:         id,
+					BaseURL:          mBase,
+					Reasoning:        cm.Reasoning,
+					ThinkingLevelMap: cm.ThinkingLevelMap,
+					Input:            cm.Input,
+					Cost:             cm.Cost,
+					ContextWindow:    ctxWin,
+					MaxTokens:        maxTok,
+					Headers:          cm.Headers,
+					Compat:           cm.Compat,
+				})
+			}
+		}
+		var envKeys []string
+		if hasExisting {
+			envKeys = existing.EnvKeys
+		}
+		r.RegisterProvider(Provider{
+			ID:        id,
+			Name:      id,
+			BaseURL:   baseURL,
+			API:       api,
+			EnvKeys:   envKeys,
+			StaticKey: cfg.APIKey,
+			Headers:   cfg.Headers,
+			Models:    models,
+		})
+	}
+	return nil
+}

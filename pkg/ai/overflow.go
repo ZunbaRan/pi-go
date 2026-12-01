@@ -1,0 +1,114 @@
+package ai
+
+import (
+	"regexp"
+	"strings"
+)
+
+var overflowPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)prompt (?:is )?too long`),
+	regexp.MustCompile(`(?i)prompt exceeds max length`),
+	regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])request_too_large(?:$|[^a-z0-9_])`),
+	regexp.MustCompile(`(?i)input is too long for requested model`),
+	regexp.MustCompile(`(?i)exceeds the context window`),
+	regexp.MustCompile(`(?i)exceeds (?:the )?(?:model'?s )?maximum context length`),
+	regexp.MustCompile(`(?i)context window exceeded`),
+	regexp.MustCompile(`(?i)input token count.*exceeds the maximum`),
+	regexp.MustCompile(`(?i)maximum prompt length is \d+`),
+	regexp.MustCompile(`(?i)reduce the length of the messages`),
+	regexp.MustCompile(`(?i)maximum context length is \d+ tokens`),
+	regexp.MustCompile(`(?i)exceeds (?:the )?maximum allowed input length of [\d,]+ tokens?`),
+	regexp.MustCompile(`(?i)input \(\d+ tokens\) is longer than the model'?s context length`),
+	regexp.MustCompile(`(?i)exceeds the limit of \d+`),
+	regexp.MustCompile(`(?i)exceeds the available context size`),
+	regexp.MustCompile(`(?i)greater than the context length`),
+	regexp.MustCompile(`(?i)context window exceeds limit`),
+	regexp.MustCompile(`(?i)exceeded model token limit`),
+	regexp.MustCompile(`(?i)too large for model with \d+ maximum context length`),
+	regexp.MustCompile(`(?i)prompt has [\d,]+ tokens?, but the configured context size is [\d,]+ tokens?`),
+	regexp.MustCompile(`(?i)model_context_window_exceeded`),
+	regexp.MustCompile(`(?i)prompt too long; exceeded (?:max )?context length`),
+	regexp.MustCompile(`(?i)range of input length should be`),
+	regexp.MustCompile(`(?i)context[_ ]length[_ ]exceeded`),
+	regexp.MustCompile(`(?i)too many tokens`),
+	regexp.MustCompile(`(?i)token limit exceeded`),
+	regexp.MustCompile(`(?i)^(?:[\w -]+ API error \(413\):|413(?:\s|:|$))`),
+}
+
+var nonOverflowPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)^(?:Throttling error|Service unavailable):`),
+	regexp.MustCompile(`(?i)rate limit`),
+	regexp.MustCompile(`(?i)too many requests`),
+}
+
+// IsContextOverflow reports whether an AssistantMessage indicates context window overflow
+// (matching pi-ai v1.7.0 isContextOverflow).
+func IsContextOverflow(msg Message, contextWindow int) bool {
+	if msg.StopReason == StopError && msg.ErrorMessage != "" {
+		isNonOverflow := false
+		for _, p := range nonOverflowPatterns {
+			if p.MatchString(msg.ErrorMessage) {
+				isNonOverflow = true
+				break
+			}
+		}
+		if !isNonOverflow {
+			for _, p := range overflowPatterns {
+				if p.MatchString(msg.ErrorMessage) {
+					return true
+				}
+			}
+		}
+	}
+	if contextWindow > 0 && msg.Usage != nil {
+		inputTokens := msg.Usage.Input + msg.Usage.CacheRead
+		if msg.StopReason == StopComplete && inputTokens > contextWindow {
+			return true
+		}
+		if msg.StopReason == StopLength && msg.Usage.Output == 0 && float64(inputTokens) >= float64(contextWindow)*0.99 {
+			return true
+		}
+	}
+	return false
+}
+
+var retryablePatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\b(?:408|429|500|502|503|504|520|522|524|525|529)\b`),
+	regexp.MustCompile(`(?i)rate[_ -]?limit`),
+	regexp.MustCompile(`(?i)too many requests`),
+	regexp.MustCompile(`(?i)request rate increased too quickly`),
+	regexp.MustCompile(`(?i)overloaded`),
+	regexp.MustCompile(`(?i)temporarily unavailable`),
+	regexp.MustCompile(`(?i)service unavailable`),
+	regexp.MustCompile(`(?i)server error`),
+	regexp.MustCompile(`(?i)internal error`),
+	regexp.MustCompile(`(?i)connection reset`),
+	regexp.MustCompile(`(?i)broken pipe`),
+	regexp.MustCompile(`(?i)unexpected eof`),
+	regexp.MustCompile(`(?i)stream ended without finish_reason`),
+	regexp.MustCompile(`(?i)timeout|timed out`),
+	regexp.MustCompile(`(?i)network_error`),
+}
+
+// IsRetryableError reports whether an assistant error message is transient and eligible
+// for session-level auto-retry (never retrying auth/401/402/context-overflow errors).
+func IsRetryableError(msg Message, contextWindow int) bool {
+	if msg.StopReason != StopError {
+		return false
+	}
+	if IsContextOverflow(msg, contextWindow) {
+		return false
+	}
+	low := strings.ToLower(msg.ErrorMessage)
+	if strings.Contains(low, "401") || strings.Contains(low, "402") || strings.Contains(low, "403") ||
+		strings.Contains(low, "unauthorized") || strings.Contains(low, "invalid api key") ||
+		strings.Contains(low, "insufficient balance") || strings.Contains(low, "authentication") {
+		return false
+	}
+	for _, p := range retryablePatterns {
+		if p.MatchString(msg.ErrorMessage) {
+			return true
+		}
+	}
+	return false
+}
