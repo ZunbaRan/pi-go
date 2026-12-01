@@ -1,0 +1,7 @@
+/bin/
+/dist/
+/pi-go
+*.exe
+*.test
+*.out
+.DS_Store
