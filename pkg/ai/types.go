@@ -840,64 +840,106 @@ type AssistantMessageEvent struct {
 	Error        *Message           `json:"error,omitempty"`
 }
 
-// EventStream delivers AssistantMessageEvents over a channel and resolves to the final Message.
+// EventStream delivers AssistantMessageEvents in strict FIFO order without bounding
+// the producer (matching JS AssistantMessageEventStream), so callers that only await
+// Result() (such as Compaction or SummarizeBranch on long responses) never deadlock
+// Push() even when thousands of SSE delta chunks are emitted.
 type EventStream struct {
-	ch     chan AssistantMessageEvent
-	done   chan struct{}
-	once   sync.Once
-	mu     sync.Mutex
-	result Message
+	buf       int
+	outOnce   sync.Once
+	out       chan AssistantMessageEvent
+	done      chan struct{}
+	endOnce   sync.Once
+	mu        sync.Mutex
+	cond      *sync.Cond
+	queue     []AssistantMessageEvent
+	readIdx   int
+	closed    bool
+	result    Message
 }
 
-// NewEventStream creates an EventStream with buffered event delivery.
+// NewEventStream creates an EventStream with unbounded producer queueing.
 func NewEventStream(buf int) *EventStream {
 	if buf <= 0 {
 		buf = 128
 	}
-	return &EventStream{
-		ch:   make(chan AssistantMessageEvent, buf),
+	s := &EventStream{
+		buf:  buf,
 		done: make(chan struct{}),
 	}
+	s.cond = sync.NewCond(&s.mu)
+	return s
 }
 
-// Events returns the read-only event channel, closed when the stream finishes.
+// Events returns the read-only event channel, closed after all queued events are delivered.
 func (s *EventStream) Events() <-chan AssistantMessageEvent {
-	return s.ch
+	s.outOnce.Do(func() {
+		s.out = make(chan AssistantMessageEvent, s.buf)
+		go func() {
+			defer close(s.out)
+			for {
+				s.mu.Lock()
+				for s.readIdx >= len(s.queue) && !s.closed {
+					s.cond.Wait()
+				}
+				if s.readIdx >= len(s.queue) && s.closed {
+					s.mu.Unlock()
+					return
+				}
+				ev := s.queue[s.readIdx]
+				s.queue[s.readIdx] = AssistantMessageEvent{} // release references promptly
+				s.readIdx++
+				if s.readIdx > 512 && s.readIdx*2 >= len(s.queue) {
+					rem := len(s.queue) - s.readIdx
+					copy(s.queue[:rem], s.queue[s.readIdx:])
+					s.queue = s.queue[:rem]
+					s.readIdx = 0
+				}
+				s.mu.Unlock()
+				s.out <- ev
+			}
+		}()
+	})
+	return s.out
 }
 
-// Push sends an event to consumers. Must not be called after End.
+// Push appends an event to the stream without blocking the producer. Must not be called after End.
 func (s *EventStream) Push(ev AssistantMessageEvent) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	switch ev.Type {
 	case AssistantEventDone:
 		if ev.Message != nil {
-			s.mu.Lock()
 			s.result = ev.Message.Clone()
-			s.mu.Unlock()
 		}
 	case AssistantEventError:
 		if ev.Error != nil {
-			s.mu.Lock()
 			s.result = ev.Error.Clone()
-			s.mu.Unlock()
 		}
 	}
-	s.ch <- ev
+	s.queue = append(s.queue, ev)
+	s.cond.Broadcast()
+	s.mu.Unlock()
 }
 
-// End closes the event stream and finalizes the result if not already set.
+// End finalizes the result and marks the stream complete.
 func (s *EventStream) End(final *Message) {
-	s.once.Do(func() {
+	s.endOnce.Do(func() {
+		s.mu.Lock()
 		if final != nil {
-			s.mu.Lock()
 			s.result = final.Clone()
-			s.mu.Unlock()
 		}
-		close(s.ch)
+		s.closed = true
+		s.cond.Broadcast()
 		close(s.done)
+		s.mu.Unlock()
 	})
 }
 
-// Result waits for the stream to finish and returns the final AssistantMessage.
+// Result waits for End() and returns the final AssistantMessage.
 func (s *EventStream) Result() Message {
 	<-s.done
 	s.mu.Lock()

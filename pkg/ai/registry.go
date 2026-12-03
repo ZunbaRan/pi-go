@@ -440,7 +440,9 @@ func (r *Registry) ResolveAPIKey(providerID, explicit string, env map[string]str
 
 // Stream dispatches a model stream request through the registered APIDriver (routing virtual models if needed).
 func (r *Registry) Stream(ctx context.Context, model Model, transcript TranscriptContext, opts StreamOptions) *EventStream {
-	if model.API == VirtualModelAPI {
+	origProvider := model.Provider
+	wasVirtual := model.API == VirtualModelAPI
+	if wasVirtual {
 		vm, hasVM := r.VirtualModel(model.Provider, model.ID)
 		if !hasVM || vm.Route == nil {
 			s := NewEventStream(4)
@@ -489,6 +491,11 @@ func (r *Registry) Stream(ctx context.Context, model Model, transcript Transcrip
 	}
 
 	r.mu.RLock()
+	if wasVirtual && model.Provider != origProvider && opts.APIKey != "" {
+		if origKey := r.resolveKeyLocked(origProvider, "", opts.Env); origKey != "" && opts.APIKey == origKey {
+			opts.APIKey = ""
+		}
+	}
 	driver, ok := r.drivers[model.API]
 	prov := r.providers[model.Provider]
 	resolvedKey := r.resolveKeyLocked(model.Provider, opts.APIKey, opts.Env)

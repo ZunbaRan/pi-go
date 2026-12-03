@@ -163,3 +163,76 @@ func TestPureGoOversizedImageResizeAndToolResultNormalization(t *testing.T) {
 		t.Errorf("got hint %q, want %q", norm[2].Text, wantHint)
 	}
 }
+
+func TestEventStreamUnboundedProducerNeverDeadlocksResultOnlyCaller(t *testing.T) {
+	// Small buffer (4), 2500 pushed delta events, caller only calls Result() without Events()
+	s := ai.NewEventStream(4)
+	go func() {
+		for i := 0; i < 2500; i++ {
+			s.Push(ai.AssistantMessageEvent{
+				Type:  ai.AssistantEventTextDelta,
+				Delta: "chunk",
+			})
+		}
+		final := ai.Message{
+			Role:            ai.RoleAssistant,
+			Content:         []ai.ContentBlock{ai.TextBlock("long summary done")},
+			ContentIsBlocks: true,
+			StopReason:      ai.StopComplete,
+		}
+		s.Push(ai.AssistantMessageEvent{Type: ai.AssistantEventDone, Reason: ai.StopComplete, Message: &final})
+		s.End(&final)
+	}()
+
+	res := s.Result()
+	if res.TextContent() != "long summary done" {
+		t.Fatalf("unexpected Result(): %+v", res)
+	}
+}
+
+func TestVirtualModelCrossProviderAPIKeyResolution(t *testing.T) {
+	reg := ai.NewRegistry()
+	var seenKey string
+	var seenProv string
+	reg.RegisterAPIDriver(&fakeDriver{onStream: func(m ai.Model, opts ai.StreamOptions) {
+		seenProv = m.Provider
+		seenKey = opts.APIKey
+	}})
+	reg.RegisterProvider(ai.Provider{
+		ID:        "prov-a",
+		Name:      "Provider A",
+		API:       "fake-api",
+		StaticKey: "key-from-prov-a",
+		Models:    []ai.Model{{ID: "a-fast", API: "fake-api", Provider: "prov-a"}},
+	})
+	reg.RegisterProvider(ai.Provider{
+		ID:        "prov-b",
+		Name:      "Provider B",
+		API:       "fake-api",
+		StaticKey: "key-from-prov-b",
+		Models:    []ai.Model{{ID: "b-flash", API: "fake-api", Provider: "prov-b"}},
+	})
+	reg.RegisterVirtualModel(ai.VirtualModelDefinition{
+		Provider: "prov-a",
+		ID:       "cross-router",
+		Name:     "Cross Provider Router",
+		Route: func(_ context.Context, _ ai.ModelRouteRequest) (ai.ModelRoute, error) {
+			phys, _ := reg.ResolveModel("prov-b", "b-flash")
+			return ai.ModelRoute{Model: phys, ThinkingLevel: ai.ThinkingOff}, nil
+		},
+	})
+
+	vm, _ := reg.ResolveModel("prov-a", "cross-router")
+	// Even if a caller pre-populated prov-a's ambient key, routing to prov-b must resolve prov-b's key!
+	res := reg.Stream(context.Background(), vm, ai.TranscriptContext{}, ai.StreamOptions{
+		APIKey: "key-from-prov-a",
+	}).Result()
+	if res.StopReason != ai.StopComplete {
+		t.Fatalf("cross-provider virtual stream failed: %+v", res)
+	}
+	if seenProv != "prov-b" || seenKey != "key-from-prov-b" {
+		t.Fatalf("expected prov-b + key-from-prov-b, got prov=%q key=%q", seenProv, seenKey)
+	}
+}
+
+

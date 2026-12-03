@@ -447,15 +447,20 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 	var reg *ai.Registry
 	if opts.Registry != nil {
 		reg = opts.Registry.Clone()
+		if agentDir != "" && reg.AuthStorage() == nil {
+			if authStore, authErr := ai.LoadAuthStorage(filepath.Join(agentDir, "auth.json")); authErr == nil {
+				reg.SetAuthStorage(authStore)
+			}
+		}
 	} else {
 		reg = DefaultRegistry()
-	}
-	if agentDir != "" {
-		if err := reg.LoadModelsJSON(filepath.Join(agentDir, "models.json")); err != nil {
-			return nil, err
-		}
-		if authStore, authErr := ai.LoadAuthStorage(filepath.Join(agentDir, "auth.json")); authErr == nil {
-			reg.SetAuthStorage(authStore)
+		if agentDir != "" {
+			if err := reg.LoadModelsJSON(filepath.Join(agentDir, "models.json")); err != nil {
+				return nil, err
+			}
+			if authStore, authErr := ai.LoadAuthStorage(filepath.Join(agentDir, "auth.json")); authErr == nil {
+				reg.SetAuthStorage(authStore)
+			}
 		}
 	}
 
@@ -715,6 +720,9 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 			}
 			explicit := rt.opts.APIKey
 			rt.mu.Unlock()
+			if curModel := rt.agent.Model(); curModel.API == ai.VirtualModelAPI && curModel.Provider == provider {
+				return explicit
+			}
 			return rt.registry.ResolveAPIKey(provider, explicit, curEnv)
 		},
 		MakeToolCallCtx: func(parentCallID string, current agent.AgentContext, curModel ai.Model, curThinking ai.ThinkingLevel) *agent.ToolCallContext {
@@ -1969,11 +1977,15 @@ func (rt *SessionRuntime) runCompactionInternal(ctx context.Context, reason, cus
 			}
 		}
 
+		compAPIKey := explicitKey
+		if curModel.API != ai.VirtualModelAPI {
+			compAPIKey = rt.registry.ResolveAPIKey(curModel.Provider, explicitKey, envCopy)
+		}
 		var err error
 		res, err = compaction.Compact(ctx, prep, compaction.Options{
 			Model:              curModel,
 			StreamFn:           streamFn,
-			APIKey:             rt.registry.ResolveAPIKey(curModel.Provider, explicitKey, envCopy),
+			APIKey:             compAPIKey,
 			Env:                envCopy,
 			Thinking:           curThinking,
 			CustomInstructions: customInstructions,

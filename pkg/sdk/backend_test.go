@@ -150,3 +150,44 @@ finished:
 		t.Errorf("expected codemode and sum_pair tool events, got: %v", toolsStarted)
 	}
 }
+
+func TestBackendCloseTerminatesEventsRangeCleanly(t *testing.T) {
+	b := sdk.New(sdk.Config{
+		Cwd:       t.TempDir(),
+		NoSession: true,
+		Provider:  "deepseek",
+		Model:     "deepseek-v4-flash",
+		APIKey:    "dummy",
+	})
+	if err := b.Start(context.Background()); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range b.Events() {
+		}
+	}()
+
+	// Restart keeps Events() open
+	if err := b.Restart(); err != nil {
+		t.Fatalf("Restart failed: %v", err)
+	}
+	select {
+	case <-done:
+		t.Fatalf("Events() closed prematurely during Restart()")
+	default:
+	}
+
+	// Close terminates Events() range cleanly without leaking goroutines
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("for range b.Events() did not terminate after Close()")
+	}
+}
+

@@ -96,14 +96,16 @@ type Config struct {
 
 // Backend runs pi-go completely in-process behind a thread-safe channel/method API.
 type Backend struct {
-	mu     sync.Mutex
-	cfg    Config
-	rt     *runtime.SessionRuntime
-	unsub  func()
-	status Status
-	busy   bool
-	closed bool
-	events chan Event
+	mu           sync.Mutex
+	emitMu       sync.RWMutex
+	cfg          Config
+	rt           *runtime.SessionRuntime
+	unsub        func()
+	status       Status
+	busy         bool
+	closed       bool
+	eventsClosed bool
+	events       chan Event
 }
 
 // New creates an embedded Backend; call Start() to initialize its runtime and connect MCP servers.
@@ -204,6 +206,11 @@ func (b *Backend) setStatusLocked(s Status) {
 }
 
 func (b *Backend) emit(e Event) {
+	b.emitMu.RLock()
+	defer b.emitMu.RUnlock()
+	if b.eventsClosed {
+		return
+	}
 	select {
 	case b.events <- e:
 	default:
@@ -433,11 +440,17 @@ func (b *Backend) Restart() error {
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.emitMu.Lock()
+	if b.eventsClosed {
+		b.events = make(chan Event, 1024)
+		b.eventsClosed = false
+	}
+	b.emitMu.Unlock()
 	b.closed = false
 	return b.startLocked(context.Background())
 }
 
-// Close shuts down the backend and its MCP connections.
+// Close shuts down the backend, its MCP connections, and closes Events() cleanly.
 func (b *Backend) Close() error {
 	b.mu.Lock()
 	b.closed = true
@@ -451,10 +464,17 @@ func (b *Backend) Close() error {
 	if unsub != nil {
 		unsub()
 	}
+	var err error
 	if rt != nil {
-		return rt.Close()
+		err = rt.Close()
 	}
-	return nil
+	b.emitMu.Lock()
+	if !b.eventsClosed {
+		b.eventsClosed = true
+		close(b.events)
+	}
+	b.emitMu.Unlock()
+	return err
 }
 
 // FriendlyError maps raw provider HTTP/network error messages into clean user-facing explanations.

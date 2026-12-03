@@ -821,10 +821,14 @@ func (rt *SessionRuntime) NavigateTree(ctx context.Context, targetID string, opt
 					return rt.registry.Stream(sCtx, m, tx, sOpts)
 				}
 			}
+			sumAPIKey := explicitKey
+			if curModel.API != ai.VirtualModelAPI {
+				sumAPIKey = rt.registry.ResolveAPIKey(curModel.Provider, explicitKey, envCopy)
+			}
 			sumTxt, u, det, err := compaction.SummarizeBranch(ctx, abandoned, compaction.Options{
 				Model:              curModel,
 				StreamFn:           streamFn,
-				APIKey:             rt.registry.ResolveAPIKey(curModel.Provider, explicitKey, envCopy),
+				APIKey:             sumAPIKey,
 				Env:                envCopy,
 				Thinking:           rt.agent.ThinkingLevel(),
 				CustomInstructions: customInstructions,
