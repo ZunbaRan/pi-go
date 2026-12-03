@@ -130,19 +130,22 @@ func isEnvVarName(s string) bool {
 	return strings.Contains(s, "_")
 }
 
-// Registry manages registered APIDrivers and Providers.
+// Registry manages registered APIDrivers, Providers, AuthStorage, and VirtualModels.
 type Registry struct {
-	mu        sync.RWMutex
-	drivers   map[string]APIDriver
-	providers map[string]*Provider
-	order     []string
+	mu            sync.RWMutex
+	drivers       map[string]APIDriver
+	providers     map[string]*Provider
+	order         []string
+	authStorage   *AuthStorage
+	virtualModels map[string][]VirtualModelDefinition
 }
 
 // NewRegistry creates an empty Registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		drivers:   make(map[string]APIDriver),
-		providers: make(map[string]*Provider),
+		drivers:       make(map[string]APIDriver),
+		providers:     make(map[string]*Provider),
+		virtualModels: make(map[string][]VirtualModelDefinition),
 	}
 }
 
@@ -152,6 +155,7 @@ func (r *Registry) Clone() *Registry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	cp := NewRegistry()
+	cp.authStorage = r.authStorage.Clone()
 	for k, d := range r.drivers {
 		cp.drivers[k] = d
 	}
@@ -170,7 +174,24 @@ func (r *Registry) Clone() *Registry {
 			cp.order = append(cp.order, id)
 		}
 	}
+	for prov, defs := range r.virtualModels {
+		cp.virtualModels[prov] = append([]VirtualModelDefinition(nil), defs...)
+	}
 	return cp
+}
+
+// SetAuthStorage attaches an AuthStorage (<agentDir>/auth.json) to r.
+func (r *Registry) SetAuthStorage(store *AuthStorage) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.authStorage = store
+}
+
+// AuthStorage returns the attached AuthStorage, if any.
+func (r *Registry) AuthStorage() *AuthStorage {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.authStorage
 }
 
 // RegisterAPIDriver registers or replaces a protocol driver.
@@ -211,6 +232,128 @@ func (r *Registry) RegisterProvider(p Provider) {
 	r.providers[p.ID] = &cp
 }
 
+// UnregisterProvider removes a dynamically registered provider by ID.
+func (r *Registry) UnregisterProvider(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.providers, id)
+	for i, existing := range r.order {
+		if existing == id {
+			r.order = append(r.order[:i], r.order[i+1:]...)
+			break
+		}
+	}
+}
+
+// RegisterVirtualModel registers or replaces a virtual router model under def.Provider.
+func (r *Registry) RegisterVirtualModel(def VirtualModelDefinition) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.virtualModels == nil {
+		r.virtualModels = make(map[string][]VirtualModelDefinition)
+	}
+	list := r.virtualModels[def.Provider]
+	replaced := false
+	for i, existing := range list {
+		if existing.ID == def.ID {
+			list[i] = def
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		list = append(list, def)
+	}
+	r.virtualModels[def.Provider] = list
+}
+
+// UnregisterVirtualModel removes a virtual model by provider and ID.
+func (r *Registry) UnregisterVirtualModel(providerID, modelID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	list := r.virtualModels[providerID]
+	for i, existing := range list {
+		if existing.ID == modelID {
+			r.virtualModels[providerID] = append(list[:i], list[i+1:]...)
+			if len(r.virtualModels[providerID]) == 0 {
+				delete(r.virtualModels, providerID)
+			}
+			return
+		}
+	}
+}
+
+// VirtualModel looks up a registered VirtualModelDefinition.
+func (r *Registry) VirtualModel(providerID, modelID string) (VirtualModelDefinition, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, d := range r.virtualModels[providerID] {
+		if d.ID == modelID {
+			return d, true
+		}
+	}
+	return VirtualModelDefinition{}, false
+}
+
+func (r *Registry) modelsForProviderLocked(providerID string) []Model {
+	var out []Model
+	if p, ok := r.providers[providerID]; ok {
+		out = append(out, p.Models...)
+	}
+	for _, vm := range r.virtualModels[providerID] {
+		out = append(out, vm.ToCatalogModel())
+	}
+	return out
+}
+
+func (r *Registry) orderedProviderIDsLocked() []string {
+	seen := make(map[string]bool, len(r.order)+len(r.virtualModels))
+	out := make([]string, 0, len(r.order)+len(r.virtualModels))
+	for _, id := range r.order {
+		seen[id] = true
+		out = append(out, id)
+	}
+	var extra []string
+	for prov := range r.virtualModels {
+		if !seen[prov] {
+			extra = append(extra, prov)
+		}
+	}
+	sort.Strings(extra)
+	return append(out, extra...)
+}
+
+func (r *Registry) resolveKeyLocked(providerID, explicit string, env map[string]string) string {
+	if explicit != "" {
+		return explicit
+	}
+	if r.authStorage != nil {
+		if k, hasStored := r.authStorage.ResolveKey(providerID, env); hasStored {
+			return k
+		}
+	}
+	if p, ok := r.providers[providerID]; ok {
+		return p.APIKey("", env)
+	}
+	return ""
+}
+
+// HasConfiguredAuth reports whether providerID has credentials via auth.json, env, StaticKey, headers, or virtual models.
+func (r *Registry) HasConfiguredAuth(providerID string, env map[string]string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.resolveKeyLocked(providerID, "", env) != "" {
+		return true
+	}
+	if p, ok := r.providers[providerID]; ok && len(p.Headers) > 0 {
+		return true
+	}
+	if len(r.virtualModels[providerID]) > 0 {
+		return true
+	}
+	return false
+}
+
 // Provider returns a registered provider by ID.
 func (r *Registry) Provider(id string) (*Provider, bool) {
 	r.mu.RLock()
@@ -223,31 +366,31 @@ func (r *Registry) Provider(id string) (*Provider, bool) {
 	return &cp, true
 }
 
-// ResolveModel looks up (provider, modelID); if provider is empty, searches all providers.
+// ResolveModel looks up (provider, modelID); if provider is empty, searches all providers (including virtual models).
 func (r *Registry) ResolveModel(providerID, modelID string) (Model, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if providerID != "" {
-		p, ok := r.providers[providerID]
-		if !ok {
+		models := r.modelsForProviderLocked(providerID)
+		if len(models) == 0 {
 			return Model{}, false
 		}
-		if modelID == "" && len(p.Models) > 0 {
-			return p.Models[0], true
+		if modelID == "" {
+			return models[0], true
 		}
-		for _, m := range p.Models {
+		for _, m := range models {
 			if m.ID == modelID {
 				return m, true
 			}
 		}
 		return Model{}, false
 	}
-	for _, id := range r.order {
-		p := r.providers[id]
-		if modelID == "" && len(p.Models) > 0 {
-			return p.Models[0], true
+	for _, id := range r.orderedProviderIDsLocked() {
+		models := r.modelsForProviderLocked(id)
+		if modelID == "" && len(models) > 0 {
+			return models[0], true
 		}
-		for _, m := range p.Models {
+		for _, m := range models {
 			if m.ID == modelID {
 				return m, true
 			}
@@ -256,60 +399,99 @@ func (r *Registry) ResolveModel(providerID, modelID string) (Model, bool) {
 	return Model{}, false
 }
 
-// AllModels returns all models across registered providers in deterministic order.
+// AllModels returns all models across registered providers (and virtual models) in deterministic order.
 func (r *Registry) AllModels() []Model {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	var out []Model
-	for _, id := range r.order {
-		if p, ok := r.providers[id]; ok {
-			out = append(out, p.Models...)
-		}
+	for _, id := range r.orderedProviderIDsLocked() {
+		out = append(out, r.modelsForProviderLocked(id)...)
 	}
 	return out
 }
 
-// AvailableModels returns models whose provider has a configured API key (or StaticKey).
+// AvailableModels returns models whose provider has configured auth (auth.json, env, StaticKey, headers, or virtual models).
 func (r *Registry) AvailableModels(env map[string]string) []Model {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	var out []Model
-	for _, id := range r.order {
-		p, ok := r.providers[id]
-		if !ok {
-			continue
-		}
-		if p.APIKey("", env) != "" || len(p.Headers) > 0 {
-			out = append(out, p.Models...)
+	for _, id := range r.orderedProviderIDsLocked() {
+		p := r.providers[id]
+		hasAuth := r.resolveKeyLocked(id, "", env) != "" || (p != nil && len(p.Headers) > 0) || len(r.virtualModels[id]) > 0
+		if hasAuth {
+			out = append(out, r.modelsForProviderLocked(id)...)
 		}
 	}
 	if len(out) == 0 {
 		// Fall back to all registered models when running before key setup so get_state / set_model work.
-		for _, id := range r.order {
-			if p, ok := r.providers[id]; ok {
-				out = append(out, p.Models...)
-			}
+		for _, id := range r.orderedProviderIDsLocked() {
+			out = append(out, r.modelsForProviderLocked(id)...)
 		}
 	}
 	return out
 }
 
-// ResolveAPIKey resolves the API key for providerID.
+// ResolveAPIKey resolves the API key for providerID (explicit -> auth.json -> env -> models.json).
 func (r *Registry) ResolveAPIKey(providerID, explicit string, env map[string]string) string {
 	r.mu.RLock()
-	p, ok := r.providers[providerID]
-	r.mu.RUnlock()
-	if !ok {
-		return explicit
-	}
-	return p.APIKey(explicit, env)
+	defer r.mu.RUnlock()
+	return r.resolveKeyLocked(providerID, explicit, env)
 }
 
-// Stream dispatches a model stream request through the registered APIDriver.
+// Stream dispatches a model stream request through the registered APIDriver (routing virtual models if needed).
 func (r *Registry) Stream(ctx context.Context, model Model, transcript TranscriptContext, opts StreamOptions) *EventStream {
+	if model.API == VirtualModelAPI {
+		vm, hasVM := r.VirtualModel(model.Provider, model.ID)
+		if !hasVM || vm.Route == nil {
+			s := NewEventStream(4)
+			errMsg := Message{
+				Role:            RoleAssistant,
+				Content:         []ContentBlock{},
+				ContentIsBlocks: true,
+				API:             model.API,
+				Provider:        model.Provider,
+				Model:           model.ID,
+				StopReason:      StopError,
+				ErrorMessage:    fmt.Sprintf("Virtual model %s/%s has no registered router", model.Provider, model.ID),
+				Timestamp:       NowMillis(),
+			}
+			s.Push(AssistantMessageEvent{Type: AssistantEventError, Reason: StopError, Error: &errMsg})
+			s.End(&errMsg)
+			return s
+		}
+		routed, err := vm.Route(ctx, ModelRouteRequest{
+			Model:         model,
+			ThinkingLevel: opts.Reasoning,
+			Reason:        RouteReasonDirect,
+			Messages:      transcript.Messages,
+		})
+		if err != nil {
+			s := NewEventStream(4)
+			errMsg := Message{
+				Role:            RoleAssistant,
+				Content:         []ContentBlock{},
+				ContentIsBlocks: true,
+				API:             model.API,
+				Provider:        model.Provider,
+				Model:           model.ID,
+				StopReason:      StopError,
+				ErrorMessage:    err.Error(),
+				Timestamp:       NowMillis(),
+			}
+			s.Push(AssistantMessageEvent{Type: AssistantEventError, Reason: StopError, Error: &errMsg})
+			s.End(&errMsg)
+			return s
+		}
+		model = routed.Model
+		if routed.ThinkingLevel != "" {
+			opts.Reasoning = routed.ThinkingLevel
+		}
+	}
+
 	r.mu.RLock()
 	driver, ok := r.drivers[model.API]
 	prov := r.providers[model.Provider]
+	resolvedKey := r.resolveKeyLocked(model.Provider, opts.APIKey, opts.Env)
 	r.mu.RUnlock()
 
 	if !ok {
@@ -330,20 +512,18 @@ func (r *Registry) Stream(ctx context.Context, model Model, transcript Transcrip
 		return s
 	}
 
-	if prov != nil {
-		if opts.APIKey == "" {
-			opts.APIKey = prov.APIKey("", opts.Env)
+	if opts.APIKey == "" {
+		opts.APIKey = resolvedKey
+	}
+	if prov != nil && len(prov.Headers) > 0 {
+		merged := make(map[string]string, len(prov.Headers)+len(opts.Headers))
+		for k, v := range prov.Headers {
+			merged[k] = ExpandEnvPlaceholders(v, opts.Env)
 		}
-		if len(prov.Headers) > 0 {
-			merged := make(map[string]string, len(prov.Headers)+len(opts.Headers))
-			for k, v := range prov.Headers {
-				merged[k] = ExpandEnvPlaceholders(v, opts.Env)
-			}
-			for k, v := range opts.Headers {
-				merged[k] = v
-			}
-			opts.Headers = merged
+		for k, v := range opts.Headers {
+			merged[k] = v
 		}
+		opts.Headers = merged
 	}
 	return driver.Stream(ctx, model, transcript, opts)
 }

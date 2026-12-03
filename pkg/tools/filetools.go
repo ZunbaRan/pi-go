@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -88,8 +87,13 @@ func detectImageMime(data []byte, filePath string) string {
 	return ""
 }
 
-// NewReadTool creates Pi's built-in "read" tool.
+// NewReadTool creates Pi's built-in "read" tool (with automatic oversized image downscaling enabled).
 func NewReadTool(defaultCwd string) agent.Tool {
+	return NewReadToolWithOptions(defaultCwd, true)
+}
+
+// NewReadToolWithOptions creates Pi's built-in "read" tool with configurable image auto-resize.
+func NewReadToolWithOptions(defaultCwd string, autoResizeImages bool) agent.Tool {
 	return agent.Tool{
 		Name:          "read",
 		Label:         "read",
@@ -137,20 +141,29 @@ func NewReadTool(defaultCwd string) agent.Tool {
 				return agent.ToolResult{}, err
 			}
 			if mime := detectImageMime(data, absPath); mime != "" {
-				b64 := base64.StdEncoding.EncodeToString(data)
-				note := fmt.Sprintf("Read image file [%s]", mime)
+				proc := ProcessImage(data, mime, autoResizeImages, nil)
+				if !proc.OK {
+					return agent.ToolResult{
+						Content:           []ai.ContentBlock{ai.TextBlock(proc.Message)},
+						StructuredContent: proc.Message,
+					}, nil
+				}
+				note := fmt.Sprintf("Read image file [%s]", proc.MIMEType)
+				for _, h := range proc.Hints {
+					note += "\n" + h
+				}
 				if callCtx != nil && callCtx.Model.ID != "" && !callCtx.Model.SupportsImages() {
 					note += "\n[Current model does not support images. The image will be omitted from this request.]"
 				}
 				return agent.ToolResult{
 					Content: []ai.ContentBlock{
 						ai.TextBlock(note),
-						ai.ImageBlock(b64, mime),
+						ai.ImageBlock(proc.Data, proc.MIMEType),
 					},
 					StructuredContent: map[string]any{
 						"type":     "image",
-						"data":     b64,
-						"mimeType": mime,
+						"data":     proc.Data,
+						"mimeType": proc.MIMEType,
 						"note":     note,
 					},
 				}, nil

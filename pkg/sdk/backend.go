@@ -16,6 +16,7 @@ import (
 
 	"pi-go/pkg/agent"
 	"pi-go/pkg/ai"
+	"pi-go/pkg/extensions"
 	"pi-go/pkg/mcp"
 	"pi-go/pkg/runtime"
 )
@@ -71,6 +72,13 @@ type Config struct {
 	AppendSystemPrompts []string
 	BuiltinTools        bool // false (default for embedded apps like agent-lite) -> NoBuiltinTools=true
 	NoContextFiles      bool
+	NoSkills            bool
+	SkillPaths          []string
+	NoPromptTemplates   bool
+	PromptPaths         []string
+	NoExtensions        bool
+	Extensions          []extensions.InlineExtension
+	AutoResizeImages    *bool
 	Env                 map[string]string
 	CustomTools         []agent.Tool
 	// InMemoryMCPServers binds in-process *mcp.Server instances directly over memory pipes!
@@ -160,6 +168,13 @@ func (b *Backend) startLocked(ctx context.Context) error {
 		AppendSystemPrompts: b.cfg.AppendSystemPrompts,
 		NoBuiltinTools:      !b.cfg.BuiltinTools,
 		NoContextFiles:      b.cfg.NoContextFiles,
+		NoSkills:            b.cfg.NoSkills,
+		SkillPaths:          b.cfg.SkillPaths,
+		NoPromptTemplates:   b.cfg.NoPromptTemplates,
+		PromptPaths:         b.cfg.PromptPaths,
+		NoExtensions:        b.cfg.NoExtensions,
+		Extensions:          b.cfg.Extensions,
+		AutoResizeImages:    b.cfg.AutoResizeImages,
 		CustomTools:         b.cfg.CustomTools,
 		ExtraMCPEntries:     extraMCP,
 		AutoEnableCodemode:  b.cfg.AutoEnableCodemode,
@@ -298,7 +313,7 @@ func (b *Backend) Prompt(text string) error {
 		return errors.New("agent is offline")
 	}
 	behavior := ""
-	if busy {
+	if busy || rt.IsStreaming() {
 		behavior = "followUp"
 	}
 

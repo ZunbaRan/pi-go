@@ -1107,6 +1107,16 @@ func (m *Manager) appendEntryLocked(e Entry) (Entry, error) {
 	return e, nil
 }
 
+func marshalJSONLine(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 func (m *Manager) persistEntryLocked(e Entry) error {
 	if !m.persist || m.filePath == "" {
 		return nil
@@ -1117,7 +1127,7 @@ func (m *Manager) persistEntryLocked(e Entry) error {
 	if !m.flushed {
 		return m.rewriteFileLocked()
 	}
-	line, err := json.Marshal(e)
+	line, err := marshalJSONLine(e)
 	if err != nil {
 		return err
 	}
@@ -1126,7 +1136,7 @@ func (m *Manager) persistEntryLocked(e Entry) error {
 		return err
 	}
 	defer f.Close()
-	_, err = f.Write(append(line, '\n'))
+	_, err = f.Write(line)
 	return err
 }
 
@@ -1138,19 +1148,17 @@ func (m *Manager) rewriteFileLocked() error {
 		return err
 	}
 	var buf bytes.Buffer
-	hdrBytes, err := json.Marshal(m.header)
+	hdrLine, err := marshalJSONLine(m.header)
 	if err != nil {
 		return err
 	}
-	buf.Write(hdrBytes)
-	buf.WriteByte('\n')
+	buf.Write(hdrLine)
 	for _, e := range m.entries {
-		eb, err := json.Marshal(e)
+		el, err := marshalJSONLine(e)
 		if err != nil {
 			return err
 		}
-		buf.Write(eb)
-		buf.WriteByte('\n')
+		buf.Write(el)
 	}
 	if err := os.WriteFile(m.filePath, buf.Bytes(), 0o600); err != nil {
 		return err

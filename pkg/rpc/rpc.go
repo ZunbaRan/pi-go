@@ -15,6 +15,7 @@ import (
 
 	"pi-go/pkg/agent"
 	"pi-go/pkg/ai"
+	"pi-go/pkg/extensions"
 	"pi-go/pkg/runtime"
 	"pi-go/pkg/session"
 )
@@ -22,16 +23,19 @@ import (
 // Server serves Pi's JSONL RPC protocol over an input reader and output writer.
 type Server struct {
 	rt      *runtime.SessionRuntime
+	ui      *rpcUIContext
 	writeMu sync.Mutex
 	out     io.Writer
 }
 
 // NewServer creates a new RPC Server bound to rt and writing JSONL lines to out.
 func NewServer(rt *runtime.SessionRuntime, out io.Writer) *Server {
-	return &Server{
+	s := &Server{
 		rt:  rt,
 		out: out,
 	}
+	s.ui = newRPCUIContext(s)
+	return s
 }
 
 // WriteJSONLine serializes v as a single strict LF-terminated JSONL record without HTML escaping.
@@ -100,13 +104,38 @@ type rpcEnvelope struct {
 	ExcludeFromContext bool               `json:"excludeFromContext"`
 	SessionPath        string             `json:"sessionPath"`
 	EntryID            string             `json:"entryId"`
+	TargetID           string             `json:"targetId"`
+	Summarize          bool               `json:"summarize"`
+	Label              string             `json:"label"`
 	Since              *string            `json:"since"`
 	Name               string             `json:"name"`
+	Value              string             `json:"value"`
+	Confirmed          bool               `json:"confirmed"`
+	Cancelled          bool               `json:"cancelled"`
 }
 
 // Serve reads LF-delimited JSONL commands from in until EOF or ctx cancellation,
 // streaming events and responses to s.out.
 func (s *Server) Serve(ctx context.Context, in io.Reader) error {
+	srvCtx, cancelSrv := context.WithCancel(ctx)
+	defer cancelSrv()
+
+	if runner := s.rt.ExtensionRunner(); runner != nil {
+		runner.SetUIContext(s.ui, extensions.ModeRPC)
+		unsubErr := runner.OnError(func(err extensions.ExtensionError) {
+			s.writeObj(map[string]any{
+				"type":          "extension_error",
+				"extensionPath": err.ExtensionPath,
+				"event":         err.Event,
+				"error":         err.Error,
+			})
+		})
+		defer unsubErr()
+	}
+	s.rt.SetShutdownHandler(func() {
+		cancelSrv()
+	})
+
 	unsub := s.rt.Subscribe(func(ev runtime.SessionEvent) {
 		s.writeObj(ev.ToWireMap())
 	})
@@ -117,13 +146,13 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 
 	br := bufio.NewReaderSize(in, 256*1024)
 	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if srvCtx.Err() != nil {
+			return nil
 		}
 		rawLine, err := br.ReadBytes('\n')
 		line := bytes.TrimSuffix(bytes.TrimSuffix(rawLine, []byte("\n")), []byte("\r"))
 		if len(bytes.TrimSpace(line)) > 0 {
-			s.handleLine(ctx, line, &promptWG)
+			s.handleLine(srvCtx, line, &promptWG)
 		}
 		if err != nil {
 			if err == io.EOF {
@@ -141,6 +170,12 @@ func (s *Server) handleLine(ctx context.Context, line []byte, promptWG *sync.Wai
 		return
 	}
 	if cmd.Type == "extension_ui_response" {
+		s.ui.resolve(uiResponsePayload{
+			ID:        cmd.ID,
+			Value:     cmd.Value,
+			Confirmed: cmd.Confirmed,
+			Cancelled: cmd.Cancelled,
+		})
 		return
 	}
 
@@ -157,6 +192,7 @@ func (s *Server) handleLine(ctx context.Context, line []byte, promptWG *sync.Wai
 			_, err := s.rt.Prompt(ctx, cmd.Message, runtime.PromptOptions{
 				Images:            cmd.Images,
 				StreamingBehavior: cmd.StreamingBehavior,
+				Source:            "rpc",
 				OnPreflight: func(disp runtime.PromptDisposition) {
 					preflightSent.Do(func() {
 						pfMu.Lock()
@@ -378,7 +414,34 @@ func (s *Server) handleLine(ctx context.Context, line []byte, promptWG *sync.Wai
 		s.writeObj(okResp(id, "get_messages", map[string]any{"messages": msgs}))
 
 	case "get_commands":
-		s.writeObj(okResp(id, "get_commands", map[string]any{"commands": []any{}}))
+		cmds := s.rt.GetCommands()
+		if cmds == nil {
+			cmds = []extensions.SlashCommandInfo{}
+		}
+		s.writeObj(okResp(id, "get_commands", map[string]any{"commands": cmds}))
+
+	case "navigate_tree":
+		target := cmd.TargetID
+		if target == "" {
+			target = cmd.EntryID
+		}
+		cancelled, err := s.rt.NavigateTree(ctx, target, extensions.NavigateTreeOptions{
+			Summarize:          cmd.Summarize,
+			CustomInstructions: cmd.CustomInstructions,
+			Label:              cmd.Label,
+		})
+		if err != nil {
+			s.writeObj(errResp(id, "navigate_tree", err.Error()))
+			return
+		}
+		s.writeObj(okResp(id, "navigate_tree", map[string]any{"cancelled": cancelled}))
+
+	case "reload":
+		if err := s.rt.Reload(ctx); err != nil {
+			s.writeObj(errResp(id, "reload", err.Error()))
+			return
+		}
+		s.writeObj(okResp(id, "reload", nil))
 
 	case "export_html":
 		s.writeObj(errResp(id, "export_html", "HTML export is not supported in pi-go"))

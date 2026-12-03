@@ -17,12 +17,12 @@ import (
 	"pi-go/pkg/ai"
 	"pi-go/pkg/ai/deepseek"
 	"pi-go/pkg/ai/openai"
-	"pi-go/pkg/codemode"
 	"pi-go/pkg/compaction"
+	"pi-go/pkg/extensions"
 	"pi-go/pkg/mcp"
 	"pi-go/pkg/session"
+	"pi-go/pkg/skills"
 	"pi-go/pkg/tools"
-	"pi-go/pkg/toolsearch"
 )
 
 // PromptDisposition describes how Prompt() handled the input.
@@ -32,6 +32,7 @@ const (
 	DispositionStarted        PromptDisposition = "started"
 	DispositionQueuedSteer    PromptDisposition = "queued_steer"
 	DispositionQueuedFollowUp PromptDisposition = "queued_follow_up"
+	DispositionHandled        PromptDisposition = "handled"
 )
 
 // SessionEventType extends agent.EventType with session-level lifecycle events.
@@ -307,45 +308,56 @@ type StateSnapshot struct {
 
 // PromptOptions configures a single SessionRuntime.Prompt invocation.
 type PromptOptions struct {
-	Images            []ai.ContentBlock
-	StreamingBehavior string // "" | "steer" | "followUp"
-	OnPreflight       func(disposition PromptDisposition)
+	Images                []ai.ContentBlock
+	StreamingBehavior     string // "" | "steer" | "followUp"
+	ExpandPromptTemplates *bool  // Defaults to true when nil
+	Source                string // "interactive" | "rpc" | "extension"
+	OnPreflight           func(disposition PromptDisposition)
 }
 
 // Options configures a new SessionRuntime.
 type Options struct {
-	Cwd                 string
-	AgentDir            string
-	SessionDir          string
-	SessionFile         string
-	SessionID           string
-	SessionName         string
-	ContinueRecent      bool
-	ForkFrom            string
-	NoSession           bool
-	Provider            string
-	Model               string
-	APIKey              string
-	ThinkingLevel       ai.ThinkingLevel
-	SystemPrompt        string
-	HasSystemPromptFlag bool
-	AppendSystemPrompts []string
-	NoContextFiles      bool
-	NoTools             bool
-	NoBuiltinTools      bool
-	AllowedTools        []string
-	ExcludedTools       []string
-	NoMCP               bool
-	CustomTools         []agent.Tool
-	ExtraMCPEntries     []mcp.ServerEntry
-	AutoEnableCodemode  *bool
-	AutoCompaction      *bool
-	CompactionSettings  *compaction.Settings
-	AutoRetry           *bool
-	RetrySettings       *RetrySettings
-	StreamFn            ai.StreamFn
-	Registry            *ai.Registry
-	Env                 map[string]string
+	Cwd                       string
+	AgentDir                  string
+	SessionDir                string
+	SessionFile               string
+	SessionID                 string
+	SessionName               string
+	ContinueRecent            bool
+	ForkFrom                  string
+	NoSession                 bool
+	Provider                  string
+	Model                     string
+	APIKey                    string
+	ThinkingLevel             ai.ThinkingLevel
+	SystemPrompt              string
+	HasSystemPromptFlag       bool
+	AppendSystemPrompts       []string
+	NoContextFiles            bool
+	NoTools                   bool
+	NoBuiltinTools            bool
+	AllowedTools              []string
+	ExcludedTools             []string
+	NoMCP                     bool
+	CustomTools               []agent.Tool
+	ExtraMCPEntries           []mcp.ServerEntry
+	AutoEnableCodemode        *bool
+	AutoCompaction            *bool
+	CompactionSettings        *compaction.Settings
+	AutoRetry                 *bool
+	RetrySettings             *RetrySettings
+	AutoResizeImages          *bool
+	Extensions                []extensions.InlineExtension
+	NoExtensions              bool
+	DisabledBuiltinExtensions []string
+	EventBus                  *extensions.EventBus
+	NoSkills                  bool
+	SkillPaths                []string
+	NoPromptTemplates         bool
+	PromptPaths               []string
+	StreamFn                  ai.StreamFn
+	Registry                  *ai.Registry
+	Env                       map[string]string
 }
 
 // DefaultRegistry returns a fresh Registry with built-in OpenAI-Completions driver and DeepSeek provider registered.
@@ -373,7 +385,8 @@ func ResolveAgentDir(optsAgentDir string, env map[string]string) string {
 	return filepath.Join(home, ".pi", "agent")
 }
 
-// SessionRuntime ties together Agent, SessionManager, MCP, Built-in Tools, Codemode, Compaction, and Retry.
+// SessionRuntime ties together Agent, SessionManager, ResourceLoader, Extensions, MCP,
+// Built-in Tools, Codemode, Tool Search, Skills, Prompts, Compaction, and Retry.
 type SessionRuntime struct {
 	mu sync.Mutex
 
@@ -382,15 +395,24 @@ type SessionRuntime struct {
 	agentDir           string
 	registry           *ai.Registry
 	sessionMgr         *session.Manager
+	resourceLoader     *ResourceLoader
+	extRunner          *extensions.Runner
 	mcpMgr             *mcp.Manager
 	agent              *agent.Agent
 	unsubAgent         func()
 	compactionSettings compaction.Settings
 	retrySettings      RetrySettings
+	autoResizeImages   bool
 
-	allTools        []agent.Tool
-	activeToolNames map[string]bool
-	promptOpts      SystemPromptOptions
+	allTools            []agent.Tool
+	toolSources         map[string]skills.SourceInfo
+	activeToolNames     map[string]bool
+	activatedOnReg      map[string]bool
+	promptOpts          SystemPromptOptions
+	pendingCustomMsgs   []ai.Message
+	pendingNextTurnMsgs []ai.Message
+	shutdownHandler     func()
+	turnCounter         int
 
 	isRunning      bool
 	isCompacting   bool
@@ -432,10 +454,12 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		if err := reg.LoadModelsJSON(filepath.Join(agentDir, "models.json")); err != nil {
 			return nil, err
 		}
+		if authStore, authErr := ai.LoadAuthStorage(filepath.Join(agentDir, "auth.json")); authErr == nil {
+			reg.SetAuthStorage(authStore)
+		}
 	}
 
 	env := make(map[string]string)
-	// Load optional <agentDir>/auth.json credentials into env fallback if present
 	loadAuthJSONIntoEnv(agentDir, reg, env)
 	for k, v := range opts.Env {
 		env[k] = v
@@ -470,6 +494,11 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		retSettings.Enabled = *opts.AutoRetry
 	}
 
+	autoResize := userSettings.AutoResizeImages
+	if opts.AutoResizeImages != nil {
+		autoResize = *opts.AutoResizeImages
+	}
+
 	rt := &SessionRuntime{
 		opts:               opts,
 		cwd:                cwd,
@@ -478,51 +507,68 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		sessionMgr:         sessMgr,
 		compactionSettings: compSettings,
 		retrySettings:      retSettings,
+		autoResizeImages:   autoResize,
+		toolSources:        make(map[string]skills.SourceInfo),
 		activeToolNames:    make(map[string]bool),
+		activatedOnReg:     make(map[string]bool),
 		subscribers:        make(map[int]func(SessionEvent)),
 	}
 	rt.opts.Env = env
 
-	// Resolve initial model & thinking level (CLI flags -> restored session -> settings.json -> builtin default)
+	disabledBuiltins := slices.Clone(opts.DisabledBuiltinExtensions)
+	if opts.NoMCP && !slices.Contains(disabledBuiltins, BuiltinMCPName) {
+		disabledBuiltins = append(disabledBuiltins, BuiltinMCPName)
+	}
+
+	mergedSkills := append(slices.Clone(userSettings.Skills), opts.SkillPaths...)
+	mergedPrompts := append(slices.Clone(userSettings.Prompts), opts.PromptPaths...)
+	isDefAgent := opts.AgentDir == "" && isDefaultAgentDirPath(agentDir)
+
+	rt.resourceLoader = NewResourceLoader(ctx, ResourceLoaderOptions{
+		Cwd:                       cwd,
+		AgentDir:                  agentDir,
+		IsDefaultAgentDir:         isDefAgent,
+		NoExtensions:              opts.NoExtensions,
+		DisabledBuiltinExtensions: disabledBuiltins,
+		Extensions:                opts.Extensions,
+		BuiltinFactory: func(bCtx context.Context) []extensions.InlineExtension {
+			return []extensions.InlineExtension{
+				BuiltinToolSearchExtension(rt),
+				BuiltinCodemodeExtension(rt),
+				BuiltinMCPExtension(bCtx, rt),
+			}
+		},
+		EventBus:            opts.EventBus,
+		NoSkills:            opts.NoSkills,
+		SkillPaths:          mergedSkills,
+		NoPromptTemplates:   opts.NoPromptTemplates,
+		PromptPaths:         mergedPrompts,
+		NoContextFiles:      opts.NoContextFiles,
+		HasSystemPromptFlag: opts.HasSystemPromptFlag,
+		SystemPromptFlag:    opts.SystemPrompt,
+		AppendSystemPrompts: opts.AppendSystemPrompts,
+	})
+	rt.extRunner = rt.resourceLoader.Runner()
+	rt.bindExtensionRunner()
+
+	// Resolve initial model & thinking level (CLI flags -> restored session -> settings.json -> builtin/extension default)
 	restoredCtx := sessMgr.BuildContext()
 	model, thinking, err := rt.resolveInitialModelAndThinking(opts, restoredCtx, userSettings)
 	if err != nil {
 		return nil, err
 	}
 
-	// Connect MCP servers unless disabled
-	var mcpTools []agent.Tool
-	if !opts.NoMCP {
-		loadedMCP := mcp.LoadConfig(agentDir, cwd, true)
-		entries := loadedMCP.Servers
-		autoCM := loadedMCP.AutoEnableCodemode
-		if len(opts.ExtraMCPEntries) > 0 {
-			entries = mergeExtraMCPEntries(entries, opts.ExtraMCPEntries)
-		}
-		if opts.AutoEnableCodemode != nil {
-			autoCM = *opts.AutoEnableCodemode
-		}
-		if len(entries) > 0 {
-			rt.mcpMgr = mcp.NewManager(mcp.Options{
-				Entries:            entries,
-				Cwd:                cwd,
-				Env:                env,
-				AutoEnableCodemode: autoCM,
-			})
-			connectedTools, _ := rt.mcpMgr.ConnectAll(ctx)
-			mcpTools = connectedTools
-		}
-	}
+	// Build tool loadout (built-ins + custom + extension tools including MCP, codemode, tool_search)
+	rt.mu.Lock()
+	rt.assembleToolsLocked()
+	rt.mu.Unlock()
+	rt.activateIndirectHelpersIfNeeded()
 
-	// Build tool loadout (built-ins + custom + MCP + tool_search + codemode)
-	rt.assembleTools(mcpTools)
-
-	// Build system prompt options
-	rt.promptOpts = rt.buildPromptOptions()
-
-	// Build initial transcript messages (empty slice on fresh sessions so Prompt() emits & persists
-	// the initial structured RoleSystem message in exact Pi v3 JSONL order).
+	rt.mu.Lock()
+	rt.promptOpts = rt.buildPromptOptionsLocked()
 	activeTools := rt.computeActiveToolsLocked()
+	rt.mu.Unlock()
+
 	initMsgs := restoredCtx.Messages
 	if initMsgs == nil {
 		initMsgs = []ai.Message{}
@@ -530,13 +576,85 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 
 	streamFn := opts.StreamFn
 	if streamFn == nil {
-		// Note: transport-level MaxRetries inside openai.Driver is set to 0 when session-level
-		// auto-retry is enabled so auto_retry_start / auto_retry_end events fire faithfully!
 		streamFn = func(sCtx context.Context, m ai.Model, tx ai.TranscriptContext, sOpts ai.StreamOptions) *ai.EventStream {
 			if opts.APIKey != "" && sOpts.APIKey == "" {
 				sOpts.APIKey = opts.APIKey
 			}
 			return rt.registry.Stream(sCtx, m, tx, sOpts)
+		}
+	}
+
+	beforeToolHook := func(_ context.Context, bctx agent.BeforeToolCallContext) *agent.BeforeToolCallResult {
+		if rt.extRunner == nil {
+			return nil
+		}
+		res, err := rt.extRunner.EmitToolCall(extensions.ToolCallEvent{
+			ToolCallID: bctx.ToolCall.ID,
+			ToolName:   bctx.ToolCall.Name,
+			Input:      bctx.Args,
+		})
+		if err != nil {
+			return &agent.BeforeToolCallResult{Block: true, Reason: err.Error()}
+		}
+		if res != nil && res.Block {
+			reason := strings.TrimSpace(res.Reason)
+			if reason == "" {
+				reason = "Tool execution was blocked by an extension"
+			}
+			return &agent.BeforeToolCallResult{Block: true, Reason: reason}
+		}
+		return nil
+	}
+
+	afterToolHook := func(_ context.Context, actx agent.AfterToolCallContext) *agent.AfterToolCallResult {
+		content := actx.Result.Content
+		details := actx.Result.Details
+		isErr := actx.IsError
+		changed := false
+
+		if rt.extRunner != nil {
+			patch := rt.extRunner.EmitToolResult(extensions.ToolResultEvent{
+				ToolCallID: actx.ToolCall.ID,
+				ToolName:   actx.ToolCall.Name,
+				Input:      actx.Args,
+				Content:    content,
+				Details:    details,
+				IsError:    isErr,
+			})
+			if patch != nil {
+				if patch.Content != nil {
+					content = patch.Content
+					changed = true
+				}
+				if patch.Details != nil {
+					details = patch.Details
+					changed = true
+				}
+				if patch.IsError != nil {
+					isErr = *patch.IsError
+					changed = true
+				}
+			}
+		}
+
+		normContent := tools.NormalizeToolResultImages(content, rt.autoResizeImages, nil)
+		if !slices.EqualFunc(normContent, content, func(a, b ai.ContentBlock) bool {
+			return a.Type == b.Type && a.Text == b.Text && a.Data == b.Data && a.MimeType == b.MimeType
+		}) {
+			content = normContent
+			changed = true
+		}
+
+		if !changed {
+			return nil
+		}
+		errCopy := isErr
+		return &agent.AfterToolCallResult{
+			Content:    content,
+			HasContent: true,
+			Details:    details,
+			HasDetails: true,
+			IsError:    &errCopy,
 		}
 	}
 
@@ -551,6 +669,44 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		SessionID:       sessMgr.SessionID(),
 		Env:             env,
 		MaxRetries:      0, // Handled at SessionRuntime level with auto_retry_start/end events
+		TransformContext: func(_ context.Context, messages []ai.Message) []ai.Message {
+			if rt.extRunner == nil {
+				return messages
+			}
+			return rt.extRunner.EmitContext(messages)
+		},
+		BeforeToolCall: beforeToolHook,
+		AfterToolCall:  afterToolHook,
+		FinishTurn: func(_ context.Context, turn agent.TurnContext) agent.TurnAction {
+			rt.flushPendingCustomMessages()
+			if rt.extRunner == nil {
+				return agent.TurnActionDefault
+			}
+			rt.mu.Lock()
+			tIdx := rt.turnCounter
+			rt.turnCounter++
+			rt.mu.Unlock()
+
+			res := rt.extRunner.EmitTurnEnd(extensions.TurnEndEvent{
+				TurnIndex:   tIdx,
+				Message:     turn.Message,
+				ToolResults: turn.ToolResults,
+			})
+			for _, entry := range res.Entries {
+				if entry.Message != nil {
+					rt.appendCustomMessageImmediate(customMessageToAIMessage(*entry.Message))
+				} else if entry.CustomType != "" {
+					if e, err := rt.sessionMgr.AppendCustomEntry(entry.CustomType, entry.CustomData); err == nil {
+						eCopy := e
+						rt.emit(SessionEvent{Type: string(EventEntryAppended), Entry: &eCopy})
+					}
+				}
+			}
+			if res.Continue {
+				return agent.TurnActionContinue
+			}
+			return agent.TurnActionDefault
+		},
 		GetAPIKey: func(_ context.Context, provider string) string {
 			rt.mu.Lock()
 			curEnv := make(map[string]string, len(rt.opts.Env))
@@ -573,6 +729,8 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 				callID := fmt.Sprintf("%s/nested_%d", parentCallID, time.Now().UnixNano()%1_000_000)
 				tc := ai.ToolCallBlock(callID, name, args)
 				nestedCfg := agent.LoopConfig{
+					BeforeToolCall: beforeToolHook,
+					AfterToolCall:  afterToolHook,
 					MakeToolCallCtx: func(id string, _ agent.AgentContext, _ ai.Model, _ ai.ThinkingLevel) *agent.ToolCallContext {
 						return &agent.ToolCallContext{
 							Cwd:         rt.cwd,
@@ -621,6 +779,10 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		if thinking != "" && thinking != ai.ThinkingOff {
 			_, _ = sessMgr.AppendThinkingLevelChange(string(thinking))
 		}
+	}
+
+	if rt.extRunner != nil {
+		rt.extRunner.EmitSessionStart(extensions.SessionStartEvent{Reason: "startup"})
 	}
 
 	return rt, nil
@@ -902,10 +1064,19 @@ func matchesToolFilter(name string, patterns []string) bool {
 	return false
 }
 
-func (rt *SessionRuntime) assembleTools(mcpTools []agent.Tool) {
+func (rt *SessionRuntime) assembleToolsLocked() {
 	opts := rt.opts
 	var reg []agent.Tool
+	srcs := make(map[string]skills.SourceInfo)
 	active := make(map[string]bool)
+	for k, v := range rt.activeToolNames {
+		if v {
+			active[k] = true
+		}
+	}
+	if rt.activatedOnReg == nil {
+		rt.activatedOnReg = make(map[string]bool)
+	}
 
 	hasAllowlist := len(opts.AllowedTools) > 0
 	allowlistFiltersMCP := opts.NoTools || slices.ContainsFunc(opts.AllowedTools, func(p string) bool {
@@ -916,23 +1087,36 @@ func (rt *SessionRuntime) assembleTools(mcpTools []agent.Tool) {
 		return len(opts.ExcludedTools) > 0 && matchesToolFilter(name, opts.ExcludedTools)
 	}
 
+	addTool := func(t agent.Tool, si skills.SourceInfo, defaultActive bool) {
+		reg = append(reg, t)
+		srcs[t.Name] = si
+		if !rt.activatedOnReg[t.Name] {
+			rt.activatedOnReg[t.Name] = true
+			if defaultActive {
+				active[t.Name] = true
+			}
+		}
+	}
+
 	// 1. Built-in coding tools
 	if !opts.NoTools && !opts.NoBuiltinTools {
 		allBuiltins := tools.AllBuiltinTools(rt.cwd)
 		defaultActive := map[string]bool{"read": true, "bash": true, "edit": true, "write": true}
 		for _, bt := range allBuiltins {
+			if bt.Name == "read" {
+				bt = tools.NewReadToolWithOptions(rt.cwd, rt.autoResizeImages)
+			}
 			if isExcluded(bt.Name) {
 				continue
 			}
+			si := skills.CreateSyntheticSourceInfo(skills.BuiltinPathPrefix+bt.Name, "builtin", skills.ScopeTemporary, "")
 			if hasAllowlist {
 				if !matchesToolFilter(bt.Name, opts.AllowedTools) {
 					continue
 				}
-				reg = append(reg, bt)
-				active[bt.Name] = true
+				addTool(bt, si, true)
 			} else if defaultActive[bt.Name] {
-				reg = append(reg, bt)
-				active[bt.Name] = true
+				addTool(bt, si, true)
 			}
 		}
 	}
@@ -946,107 +1130,64 @@ func (rt *SessionRuntime) assembleTools(mcpTools []agent.Tool) {
 			if hasAllowlist && !matchesToolFilter(ct.Name, opts.AllowedTools) {
 				continue
 			}
-			reg = append(reg, ct)
 			exp := ct.Exposure
-			if exp == "" || exp == agent.ExposureDirect || exp == agent.ExposureModelOnly {
-				active[ct.Name] = true
+			defAct := exp == "" || exp == agent.ExposureDirect || exp == agent.ExposureModelOnly
+			si := skills.CreateSyntheticSourceInfo("<sdk:"+ct.Name+">", "sdk", skills.ScopeTemporary, "")
+			addTool(ct, si, defAct)
+		}
+	}
+
+	// 3. Extension tools (including built-in mcp, codemode, tool-search, and user extensions)
+	if rt.extRunner != nil {
+		for _, rtool := range rt.extRunner.RegisteredTools() {
+			def := rtool.Definition
+			name := def.Name
+			if isExcluded(name) {
+				continue
 			}
+			isMCP := strings.HasPrefix(name, "mcp__")
+			if isMCP {
+				if allowlistFiltersMCP && (opts.NoTools || (hasAllowlist && !matchesToolFilter(name, opts.AllowedTools))) {
+					continue
+				}
+			} else {
+				if opts.NoTools {
+					continue
+				}
+				if hasAllowlist && !matchesToolFilter(name, opts.AllowedTools) {
+					// Keep inactive helper tools (codemode, tool_search) registered in allTools if indirect MCP needs them
+					if def.DefaultActive == nil || *def.DefaultActive {
+						continue
+					}
+				}
+			}
+
+			wrapped := rt.extRunner.WrapTool(def)
+			exp := wrapped.Exposure
+			defAct := exp == "" || exp == agent.ExposureDirect || exp == agent.ExposureModelOnly
+			if def.DefaultActive != nil {
+				defAct = *def.DefaultActive
+			}
+			if hasAllowlist && matchesToolFilter(name, opts.AllowedTools) {
+				defAct = true
+			}
+			addTool(wrapped, rtool.SourceInfo, defAct)
 		}
 	}
 
-	// 3. MCP tools
-	hasCodemodeExposure := false
-	hasDeferredExposure := false
-	for _, mt := range mcpTools {
-		if isExcluded(mt.Name) {
-			continue
+	// Prune active flags for tools no longer present
+	present := make(map[string]bool, len(reg))
+	for _, t := range reg {
+		present[t.Name] = true
+	}
+	for k := range active {
+		if !present[k] {
+			delete(active, k)
 		}
-		if allowlistFiltersMCP && (opts.NoTools || (hasAllowlist && !matchesToolFilter(mt.Name, opts.AllowedTools))) {
-			continue
-		}
-		reg = append(reg, mt)
-		switch mt.Exposure {
-		case "", agent.ExposureDirect, agent.ExposureModelOnly:
-			active[mt.Name] = true
-		case agent.ExposureCodemode:
-			hasCodemodeExposure = true
-		case agent.ExposureDeferred:
-			hasDeferredExposure = true
-		}
-	}
-
-	// 4. Codemode (QuickJS-WASI sandbox)
-	enableCM := false
-	if opts.AutoEnableCodemode != nil {
-		enableCM = *opts.AutoEnableCodemode
-	} else if rt.mcpMgr != nil && rt.mcpMgr.ShouldAutoEnableCodemode() {
-		enableCM = true
-	} else if hasCodemodeExposure {
-		enableCM = true
-	}
-	if hasAllowlist && matchesToolFilter(codemode.ToolName, opts.AllowedTools) {
-		enableCM = true
-	}
-	if opts.NoTools || isExcluded(codemode.ToolName) {
-		enableCM = false
-	}
-	if enableCM {
-		listedSnapshot := slices.Clone(reg)
-		cmTool := codemode.NewTool(codemode.ToolOptions{
-			ReadStore: func() map[string]any {
-				return codemode.ReadStore(rt.sessionMgr.GetBranch(""))
-			},
-			WriteStore: func(writes codemode.SandboxStoreWrites) {
-				if e, err := rt.sessionMgr.AppendCustomEntry(codemode.StoreEntryType, writes); err == nil {
-					eCopy := e
-					rt.emit(SessionEvent{Type: string(EventEntryAppended), Entry: &eCopy})
-				}
-			},
-			GetListedTools: func() []agent.Tool { return listedSnapshot },
-		})
-		reg = append(reg, cmTool)
-		active[cmTool.Name] = true
-	}
-
-	// 5. BM25 tool_search (when deferred tools exist, or explicitly allowed)
-	enableSearch := hasDeferredExposure || (hasAllowlist && matchesToolFilter(toolsearch.ToolName, opts.AllowedTools))
-	if opts.NoTools || isExcluded(toolsearch.ToolName) {
-		enableSearch = false
-	}
-	if enableSearch {
-		tsTool := toolsearch.NewTool(toolsearch.RegistryAccess{
-			GetAllTools: func() []agent.Tool {
-				rt.mu.Lock()
-				defer rt.mu.Unlock()
-				return slices.Clone(rt.allTools)
-			},
-			GetActiveNames: func() []string {
-				rt.mu.Lock()
-				defer rt.mu.Unlock()
-				names := make([]string, 0, len(rt.activeToolNames))
-				for n := range rt.activeToolNames {
-					names = append(names, n)
-				}
-				return names
-			},
-			ActivateTools: func(names []string) {
-				rt.mu.Lock()
-				for _, n := range names {
-					rt.activeToolNames[n] = true
-				}
-				updated := rt.computeActiveToolsLocked()
-				ag := rt.agent
-				rt.mu.Unlock()
-				if ag != nil {
-					ag.SetTools(updated)
-				}
-			},
-		})
-		reg = append(reg, tsTool)
-		active[tsTool.Name] = true
 	}
 
 	rt.allTools = reg
+	rt.toolSources = srcs
 	rt.activeToolNames = active
 }
 
@@ -1060,37 +1201,25 @@ func (rt *SessionRuntime) computeActiveToolsLocked() []agent.Tool {
 	return out
 }
 
-func (rt *SessionRuntime) buildPromptOptions() SystemPromptOptions {
-	opts := rt.opts
-	sysMD, appendMD := DiscoverSystemPromptFiles(rt.cwd, rt.agentDir)
-
+func (rt *SessionRuntime) buildPromptOptionsLocked() SystemPromptOptions {
+	var customPrompt string
 	var forcePrompt *string
-	customPrompt := ""
-	if opts.HasSystemPromptFlag {
-		resolved := ResolvePromptInput(opts.SystemPrompt, rt.cwd)
-		if resolved == "" {
-			empty := ""
-			forcePrompt = &empty
-		} else {
-			customPrompt = resolved
-		}
-	} else if sysMD != "" {
-		customPrompt = sysMD
-	}
-
-	var appendParts []string
-	if appendMD != "" {
-		appendParts = append(appendParts, appendMD)
-	}
-	for _, a := range opts.AppendSystemPrompts {
-		if r := strings.TrimSpace(ResolvePromptInput(a, rt.cwd)); r != "" {
-			appendParts = append(appendParts, r)
-		}
-	}
-
+	var appendPrompt string
 	var ctxFiles []ContextFile
-	if !opts.NoContextFiles {
-		ctxFiles = LoadProjectContextFiles(rt.cwd, rt.agentDir)
+	var loadedSkills []skills.Skill
+
+	if rt.resourceLoader != nil {
+		rl := rt.resourceLoader
+		rl.mu.RLock()
+		customPrompt = rl.customPrompt
+		if rl.forceSystemPrompt != nil {
+			s := *rl.forceSystemPrompt
+			forcePrompt = &s
+		}
+		appendPrompt = rl.appendSystemPrompt
+		ctxFiles = slices.Clone(rl.contextFiles)
+		loadedSkills = slices.Clone(rl.skills)
+		rl.mu.RUnlock()
 	}
 
 	var selected []string
@@ -1109,26 +1238,16 @@ func (rt *SessionRuntime) buildPromptOptions() SystemPromptOptions {
 		}
 	}
 
-	// Include MCP server instructions as prompt guidelines when MCP tools are present
-	var extraGuidelines []string
-	seenNS := make(map[string]bool)
-	for _, tl := range rt.allTools {
-		if tl.Namespace != nil && tl.Namespace.Instructions != "" && !seenNS[tl.Namespace.Name] {
-			seenNS[tl.Namespace.Name] = true
-			extraGuidelines = append(extraGuidelines, fmt.Sprintf("MCP server %s instructions: %s", tl.Namespace.Name, tl.Namespace.Instructions))
-		}
-	}
-
 	return SystemPromptOptions{
 		CustomPrompt:       customPrompt,
 		ForceSystemPrompt:  forcePrompt,
 		SelectedTools:      selected,
 		ToolSnippets:       snippets,
 		ToolGuidelines:     guidelines,
-		PromptGuidelines:   extraGuidelines,
-		AppendSystemPrompt: strings.Join(appendParts, "\n\n"),
+		AppendSystemPrompt: appendPrompt,
 		Cwd:                rt.cwd,
 		ContextFiles:       ctxFiles,
+		Skills:             loadedSkills,
 	}
 }
 
@@ -1159,7 +1278,7 @@ func (rt *SessionRuntime) emit(ev SessionEvent) {
 }
 
 func (rt *SessionRuntime) onAgentEvent(ev agent.Event) {
-	if ev.Type == agent.EventMessageStart && ev.Message != nil && ev.Message.Role == ai.RoleUser {
+	if ev.Type == agent.EventMessageStart && ev.Message != nil && (ev.Message.Role == ai.RoleUser || ev.Message.Role == ai.RoleCustom) {
 		txt := ev.Message.TextContent()
 		rt.mu.Lock()
 		changed := false
@@ -1175,6 +1294,13 @@ func (rt *SessionRuntime) onAgentEvent(ev agent.Event) {
 		rt.mu.Unlock()
 		if changed {
 			rt.emit(SessionEvent{Type: string(EventQueueUpdate), Steering: st, FollowUp: fu})
+		}
+	}
+
+	// Allow message_end extension hooks to inspect/override messages before persistence
+	if ev.Type == agent.EventMessageEnd && ev.Message != nil && rt.extRunner != nil {
+		if modified := rt.extRunner.EmitMessageEnd(*ev.Message); modified != nil {
+			ev.Message = modified
 		}
 	}
 
@@ -1199,6 +1325,62 @@ func (rt *SessionRuntime) onAgentEvent(ev agent.Event) {
 		AgentEvent: &evCopy,
 		WillRetry:  willRetry,
 	})
+
+	// Dispatch agent events to ExtensionRunner hooks
+	if rt.extRunner != nil {
+		switch ev.Type {
+		case agent.EventAgentStart:
+			rt.extRunner.EmitAgentStart()
+		case agent.EventTurnStart:
+			rt.mu.Lock()
+			tIdx := rt.turnCounter
+			rt.mu.Unlock()
+			rt.extRunner.EmitTurnStart(extensions.TurnStartEvent{
+				TurnIndex: tIdx,
+				Timestamp: ai.NowMillis(),
+			})
+		case agent.EventMessageStart:
+			if ev.Message != nil {
+				rt.extRunner.EmitMessageStart(*ev.Message)
+			}
+		case agent.EventMessageUpdate:
+			if ev.Message != nil {
+				rt.extRunner.EmitMessageUpdate(extensions.MessageUpdateEvent{
+					Message:               *ev.Message,
+					AssistantMessageEvent: ev.AssistantMessageEvent,
+				})
+			}
+		case agent.EventToolExecutionStart:
+			argsMap, _ := ev.Args.(map[string]any)
+			rt.extRunner.EmitToolExecutionStart(extensions.ToolExecutionEvent{
+				ToolCallID:       ev.ToolCallID,
+				ToolName:         ev.ToolName,
+				Args:             argsMap,
+				ParentToolCallID: ev.ParentToolCallID,
+			})
+		case agent.EventToolExecutionUpdate:
+			argsMap, _ := ev.Args.(map[string]any)
+			rt.extRunner.EmitToolExecutionUpdate(extensions.ToolExecutionEvent{
+				ToolCallID:       ev.ToolCallID,
+				ToolName:         ev.ToolName,
+				Args:             argsMap,
+				PartialResult:    ev.PartialResult,
+				ParentToolCallID: ev.ParentToolCallID,
+			})
+		case agent.EventToolExecutionEnd:
+			argsMap, _ := ev.Args.(map[string]any)
+			rt.extRunner.EmitToolExecutionEnd(extensions.ToolExecutionEvent{
+				ToolCallID:       ev.ToolCallID,
+				ToolName:         ev.ToolName,
+				Args:             argsMap,
+				Result:           ev.Result,
+				IsError:          ev.IsError,
+				ParentToolCallID: ev.ParentToolCallID,
+			})
+		case agent.EventAgentEnd:
+			rt.extRunner.EmitAgentEnd(extensions.AgentEndEvent{Messages: ev.Messages})
+		}
+	}
 
 	// Persist completed messages to JSONL SessionManager
 	if ev.Type == agent.EventMessageEnd && ev.Message != nil {
@@ -1271,21 +1453,69 @@ func hasSystemMessage(msgs []ai.Message) bool {
 	return false
 }
 
-// Prompt sends a user prompt (or queues it when StreamingBehavior is set while streaming).
+// Prompt sends a user prompt (or executes slash commands / queues when StreamingBehavior is set while streaming).
 func (rt *SessionRuntime) Prompt(ctx context.Context, text string, opts PromptOptions) (PromptDisposition, error) {
+	expand := true
+	if opts.ExpandPromptTemplates != nil {
+		expand = *opts.ExpandPromptTemplates
+	}
+	source := opts.Source
+	if source == "" {
+		source = "interactive"
+	}
+
+	// 1. Extension slash commands execute immediately (even while streaming) and manage their own LLM interaction
+	if expand && strings.HasPrefix(text, "/") {
+		if rt.tryExecuteExtensionCommand(text) {
+			if opts.OnPreflight != nil {
+				opts.OnPreflight(DispositionHandled)
+			}
+			return DispositionHandled, nil
+		}
+	}
+
+	// 2. Input event hooks (transform or handle short-circuit)
+	curText := text
+	curImages := opts.Images
+	if rt.extRunner != nil {
+		inRes := rt.extRunner.EmitInput(extensions.InputEvent{
+			Text:              curText,
+			Images:            curImages,
+			Source:            source,
+			StreamingBehavior: opts.StreamingBehavior,
+		})
+		if inRes.Action == "handled" {
+			if opts.OnPreflight != nil {
+				opts.OnPreflight(DispositionHandled)
+			}
+			return DispositionHandled, nil
+		}
+		curText = inRes.Text
+		curImages = inRes.Images
+	}
+
+	// 3. Expand /skill:<name> and /<template>
+	if expand {
+		curText = rt.expandSkillAndPromptTemplate(curText)
+	}
+
 	rt.mu.Lock()
+	if rt.isCompacting {
+		rt.mu.Unlock()
+		return "", errors.New("Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.")
+	}
 	if rt.isRunning || rt.agent.IsStreaming() {
 		behavior := opts.StreamingBehavior
 		rt.mu.Unlock()
 		switch behavior {
 		case "steer":
-			rt.Steer(text, opts.Images)
+			rt.queueSteerExpanded(curText, curImages)
 			if opts.OnPreflight != nil {
 				opts.OnPreflight(DispositionQueuedSteer)
 			}
 			return DispositionQueuedSteer, nil
 		case "followUp":
-			rt.FollowUp(text, opts.Images)
+			rt.queueFollowUpExpanded(curText, curImages)
 			if opts.OnPreflight != nil {
 				opts.OnPreflight(DispositionQueuedFollowUp)
 			}
@@ -1313,9 +1543,16 @@ func (rt *SessionRuntime) Prompt(ctx context.Context, text string, opts PromptOp
 		opts.OnPreflight(DispositionStarted)
 	}
 
+	userMsg := makeUserMessage(curText, curImages)
+	err := rt.executeClaimedRun(outerCtx, cancelOuter, settledCh, curText, curImages, userMsg)
+	return DispositionStarted, err
+}
+
+func (rt *SessionRuntime) executeClaimedRun(outerCtx context.Context, cancelOuter context.CancelFunc, settledCh chan struct{}, rawPrompt string, images []ai.ContentBlock, triggerMsg ai.Message) error {
 	aborted := false
 	defer func() {
 		cancelOuter()
+		rt.flushPendingCustomMessages()
 		rt.mu.Lock()
 		rt.isRunning = false
 		rt.cancelOuterRun = nil
@@ -1326,22 +1563,47 @@ func (rt *SessionRuntime) Prompt(ctx context.Context, text string, opts PromptOp
 			Type:    string(EventAgentSettled),
 			Aborted: aborted,
 		})
+		if rt.extRunner != nil {
+			rt.extRunner.EmitAgentSettled(extensions.AgentSettledEvent{Aborted: aborted})
+		}
 	}()
 
-	userMsg := makeUserMessage(text, opts.Images)
-	var prompts []ai.Message
-	if !hasSystemMessage(rt.agent.Messages()) {
-		sysMsg := CreateStructuredSystemMessage(rt.promptOpts, nil)
-		prompts = []ai.Message{sysMsg, userMsg}
-	} else {
-		prompts = []ai.Message{userMsg}
+	rt.flushPendingCustomMessages()
+
+	rt.mu.Lock()
+	basePO := CloneSystemPromptOptions(rt.promptOpts)
+	nextTurnMsgs := rt.pendingNextTurnMsgs
+	rt.pendingNextTurnMsgs = nil
+	rt.mu.Unlock()
+
+	effectivePO := basePO
+	var injectedCustom []extensions.CustomMessage
+	if rt.extRunner != nil {
+		draft := toSystemPromptDraft(basePO)
+		injectedCustom, draft = rt.extRunner.EmitBeforeAgentStart(rawPrompt, images, BuildSystemPrompt(basePO), draft)
+		effectivePO = fromSystemPromptDraft(draft)
 	}
+
+	var prompts []ai.Message
+	existingMsgs := rt.agent.Messages()
+	if !hasSystemMessage(existingMsgs) {
+		sysMsg := CreateStructuredSystemMessage(effectivePO, nil)
+		prompts = append(prompts, sysMsg)
+	} else if sysDelta := buildSystemDeltaIfChanged(existingMsgs, effectivePO); sysDelta != nil {
+		prompts = append(prompts, *sysDelta)
+	}
+	prompts = append(prompts, nextTurnMsgs...)
+	for _, cm := range injectedCustom {
+		prompts = append(prompts, customMessageToAIMessage(cm))
+	}
+	prompts = append(prompts, triggerMsg)
+
 	_, err := rt.agent.Prompt(outerCtx, prompts...)
 	if err != nil {
 		if outerCtx.Err() != nil || rt.abortRequested.Load() {
 			aborted = true
 		}
-		return DispositionStarted, err
+		return err
 	}
 
 	retryAttempt := 0
@@ -1361,13 +1623,13 @@ func (rt *SessionRuntime) Prompt(ctx context.Context, text string, opts PromptOp
 			break
 		}
 
-		// 1. Context overflow recovery: auto-compact once and Continue!
 		rt.mu.Lock()
 		compCfg := rt.compactionSettings
 		retryCfg := rt.retrySettings
 		curModel := rt.agent.Model()
 		rt.mu.Unlock()
 
+		// 1. Context overflow recovery: auto-compact once and Continue!
 		if lastAsst.StopReason == ai.StopError && compCfg.Enabled && !overflowAttempted &&
 			ai.IsContextOverflow(*lastAsst, curModel.ContextWindow) {
 			overflowAttempted = true
@@ -1425,7 +1687,7 @@ func (rt *SessionRuntime) Prompt(ctx context.Context, text string, opts PromptOp
 					Attempt:    retryAttempt,
 					FinalError: "Retry aborted",
 				})
-				return DispositionStarted, nil
+				return nil
 			}
 
 			rt.omitLatestAssistantEntry()
@@ -1444,7 +1706,36 @@ func (rt *SessionRuntime) Prompt(ctx context.Context, text string, opts PromptOp
 			continue
 		}
 
-		// 3. Post-turn threshold auto-compaction check
+		// 3. Actionable agent_before_settle boundary hook (extensions may inject messages and request Continue!)
+		if lastAsst.StopReason != ai.StopError && rt.extRunner != nil {
+			bRes := rt.extRunner.EmitAgentBeforeSettle(extensions.AgentBeforeSettleEvent{
+				Messages: rt.agent.Messages(),
+			})
+			for _, entry := range bRes.Entries {
+				if entry.Message != nil {
+					rt.appendCustomMessageImmediate(customMessageToAIMessage(*entry.Message))
+				} else if entry.CustomType != "" {
+					if e, eErr := rt.sessionMgr.AppendCustomEntry(entry.CustomType, entry.CustomData); eErr == nil {
+						eCopy := e
+						rt.emit(SessionEvent{Type: string(EventEntryAppended), Entry: &eCopy})
+					}
+				}
+			}
+			if bRes.Continue {
+				if _, contErr := rt.agent.Continue(outerCtx); contErr == nil {
+					continue
+				}
+			}
+		}
+
+		// 4. If new FollowUp or Steer messages arrived right before settling (e.g. from a background worker!), drain & continue!
+		if rt.agent.PendingMessageCount() > 0 && !rt.abortRequested.Load() && outerCtx.Err() == nil {
+			if _, contErr := rt.agent.Continue(outerCtx); contErr == nil {
+				continue
+			}
+		}
+
+		// 5. Post-turn threshold auto-compaction check
 		if lastAsst.StopReason != ai.StopError && compCfg.Enabled {
 			proj := rt.sessionMgr.BuildProjection()
 			branch := rt.sessionMgr.GetBranch("")
@@ -1456,7 +1747,7 @@ func (rt *SessionRuntime) Prompt(ctx context.Context, text string, opts PromptOp
 		break
 	}
 
-	return DispositionStarted, nil
+	return nil
 }
 
 func (rt *SessionRuntime) lastAssistantMessage() *ai.Message {
@@ -1486,8 +1777,7 @@ func (rt *SessionRuntime) omitLatestAssistantEntry() {
 	rt.agent.ReplaceMessages(proj.Messages)
 }
 
-// Steer queues a steering message into the active run.
-func (rt *SessionRuntime) Steer(text string, images []ai.ContentBlock) string {
+func (rt *SessionRuntime) queueSteerExpanded(text string, images []ai.ContentBlock) {
 	msg := makeUserMessage(text, images)
 	rt.mu.Lock()
 	rt.steeringTexts = append(rt.steeringTexts, text)
@@ -1496,11 +1786,9 @@ func (rt *SessionRuntime) Steer(text string, images []ai.ContentBlock) string {
 	rt.mu.Unlock()
 	rt.agent.Steer(msg)
 	rt.emit(SessionEvent{Type: string(EventQueueUpdate), Steering: st, FollowUp: fu})
-	return "queued"
 }
 
-// FollowUp queues a follow-up message into the active run.
-func (rt *SessionRuntime) FollowUp(text string, images []ai.ContentBlock) string {
+func (rt *SessionRuntime) queueFollowUpExpanded(text string, images []ai.ContentBlock) {
 	msg := makeUserMessage(text, images)
 	rt.mu.Lock()
 	rt.followUpTexts = append(rt.followUpTexts, text)
@@ -1509,6 +1797,49 @@ func (rt *SessionRuntime) FollowUp(text string, images []ai.ContentBlock) string
 	rt.mu.Unlock()
 	rt.agent.FollowUp(msg)
 	rt.emit(SessionEvent{Type: string(EventQueueUpdate), Steering: st, FollowUp: fu})
+}
+
+// Steer queues a steering message into the active run (expanding /skill: and /template).
+func (rt *SessionRuntime) Steer(text string, images []ai.ContentBlock) string {
+	curText := text
+	curImages := images
+	if rt.extRunner != nil {
+		inRes := rt.extRunner.EmitInput(extensions.InputEvent{
+			Text:              curText,
+			Images:            curImages,
+			Source:            "interactive",
+			StreamingBehavior: "steer",
+		})
+		if inRes.Action == "handled" {
+			return "handled"
+		}
+		curText = inRes.Text
+		curImages = inRes.Images
+	}
+	curText = rt.expandSkillAndPromptTemplate(curText)
+	rt.queueSteerExpanded(curText, curImages)
+	return "queued"
+}
+
+// FollowUp queues a follow-up message into the active run (expanding /skill: and /template).
+func (rt *SessionRuntime) FollowUp(text string, images []ai.ContentBlock) string {
+	curText := text
+	curImages := images
+	if rt.extRunner != nil {
+		inRes := rt.extRunner.EmitInput(extensions.InputEvent{
+			Text:              curText,
+			Images:            curImages,
+			Source:            "interactive",
+			StreamingBehavior: "followUp",
+		})
+		if inRes.Action == "handled" {
+			return "handled"
+		}
+		curText = inRes.Text
+		curImages = inRes.Images
+	}
+	curText = rt.expandSkillAndPromptTemplate(curText)
+	rt.queueFollowUpExpanded(curText, curImages)
 	return "queued"
 }
 
@@ -1588,52 +1919,89 @@ func (rt *SessionRuntime) runCompactionInternal(ctx context.Context, reason, cus
 		rt.mu.Unlock()
 	}()
 
-	branch := rt.sessionMgr.GetBranch("")
-	prep := compaction.PrepareCompaction(branch, settings)
-	if prep == nil {
-		err := errors.New("nothing to compact")
-		rt.emit(SessionEvent{
-			Type:         string(EventCompactionEnd),
-			Reason:       reason,
-			Aborted:      false,
-			WillRetry:    false,
-			ErrorMessage: err.Error(),
+	var extCompaction *compaction.Result
+	fromExt := false
+	if rt.extRunner != nil {
+		beforeRes := rt.extRunner.EmitSessionBeforeCompact(extensions.SessionBeforeCompactEvent{
+			CustomInstructions: customInstructions,
 		})
-		return nil, err
-	}
-
-	streamFn := rt.opts.StreamFn
-	if streamFn == nil {
-		streamFn = func(sCtx context.Context, m ai.Model, tx ai.TranscriptContext, sOpts ai.StreamOptions) *ai.EventStream {
-			return rt.registry.Stream(sCtx, m, tx, sOpts)
+		if beforeRes != nil {
+			if beforeRes.Cancel {
+				err := errors.New("compaction cancelled by extension")
+				rt.emit(SessionEvent{
+					Type:         string(EventCompactionEnd),
+					Reason:       reason,
+					Aborted:      true,
+					WillRetry:    false,
+					ErrorMessage: err.Error(),
+				})
+				return nil, err
+			}
+			if beforeRes.Compaction != nil {
+				extCompaction = beforeRes.Compaction
+				fromExt = true
+			}
 		}
 	}
 
-	res, err := compaction.Compact(ctx, prep, compaction.Options{
-		Model:              curModel,
-		StreamFn:           streamFn,
-		APIKey:             rt.registry.ResolveAPIKey(curModel.Provider, explicitKey, envCopy),
-		Env:                envCopy,
-		Thinking:           curThinking,
-		CustomInstructions: customInstructions,
-		SessionID:          rt.sessionMgr.SessionID(),
-	})
-	if err != nil {
-		aborted := ctx.Err() != nil
-		rt.emit(SessionEvent{
-			Type:         string(EventCompactionEnd),
-			Reason:       reason,
-			Aborted:      aborted,
-			WillRetry:    false,
-			ErrorMessage: err.Error(),
+	var res *compaction.Result
+	if extCompaction != nil {
+		res = extCompaction
+	} else {
+		branch := rt.sessionMgr.GetBranch("")
+		prep := compaction.PrepareCompaction(branch, settings)
+		if prep == nil {
+			err := errors.New("nothing to compact")
+			rt.emit(SessionEvent{
+				Type:         string(EventCompactionEnd),
+				Reason:       reason,
+				Aborted:      false,
+				WillRetry:    false,
+				ErrorMessage: err.Error(),
+			})
+			return nil, err
+		}
+
+		streamFn := rt.opts.StreamFn
+		if streamFn == nil {
+			streamFn = func(sCtx context.Context, m ai.Model, tx ai.TranscriptContext, sOpts ai.StreamOptions) *ai.EventStream {
+				return rt.registry.Stream(sCtx, m, tx, sOpts)
+			}
+		}
+
+		var err error
+		res, err = compaction.Compact(ctx, prep, compaction.Options{
+			Model:              curModel,
+			StreamFn:           streamFn,
+			APIKey:             rt.registry.ResolveAPIKey(curModel.Provider, explicitKey, envCopy),
+			Env:                envCopy,
+			Thinking:           curThinking,
+			CustomInstructions: customInstructions,
+			SessionID:          rt.sessionMgr.SessionID(),
 		})
-		return nil, err
+		if err != nil {
+			aborted := ctx.Err() != nil
+			rt.emit(SessionEvent{
+				Type:         string(EventCompactionEnd),
+				Reason:       reason,
+				Aborted:      aborted,
+				WillRetry:    false,
+				ErrorMessage: err.Error(),
+			})
+			return nil, err
+		}
 	}
 
-	entry, err := rt.sessionMgr.AppendCompaction(res.Summary, res.FirstKeptEntryID, res.TokensBefore, res.Details, false, res.Usage)
+	entry, err := rt.sessionMgr.AppendCompaction(res.Summary, res.FirstKeptEntryID, res.TokensBefore, res.Details, fromExt, res.Usage)
 	if err == nil {
 		eCopy := entry
 		rt.emit(SessionEvent{Type: string(EventEntryAppended), Entry: &eCopy})
+		if rt.extRunner != nil {
+			rt.extRunner.EmitSessionCompact(extensions.SessionCompactEvent{
+				CompactionEntry: entry,
+				FromExtension:   fromExt,
+			})
+		}
 	}
 	proj := rt.sessionMgr.BuildProjection()
 	res.EstimatedTokensAfter = compaction.EstimateProjectedContextTokens(proj, rt.sessionMgr.GetBranch("")).Tokens
@@ -1649,8 +2017,14 @@ func (rt *SessionRuntime) runCompactionInternal(ctx context.Context, reason, cus
 	return res, nil
 }
 
-// NewSession starts a fresh session (aborting any active run first).
-func (rt *SessionRuntime) NewSession(ctx context.Context, parentSession string) error {
+// NewSessionWithHooks starts a fresh session while firing session_before_switch and session_switch hooks.
+func (rt *SessionRuntime) NewSessionWithHooks(ctx context.Context, parentSession string) (bool, error) {
+	if rt.extRunner != nil {
+		if res := rt.extRunner.EmitSessionBeforeSwitch(extensions.SessionBeforeSwitchEvent{Reason: "new"}); res != nil && res.Cancel {
+			return true, nil
+		}
+	}
+	prevFile := rt.sessionMgr.SessionFile()
 	rt.Abort(ctx)
 	var nsOpts *session.NewSessionOptions
 	if parentSession != "" {
@@ -1658,14 +2032,35 @@ func (rt *SessionRuntime) NewSession(ctx context.Context, parentSession string) 
 	}
 	rt.sessionMgr.NewSession(nsOpts)
 	rt.resetAgentTranscript()
-	return nil
+	if rt.extRunner != nil {
+		rt.extRunner.EmitSessionSwitch(extensions.SessionSwitchEvent{
+			Reason:              "new",
+			PreviousSessionFile: prevFile,
+		})
+	}
+	return false, nil
 }
 
-// SwitchSession switches to an existing session JSONL file on disk.
-func (rt *SessionRuntime) SwitchSession(ctx context.Context, sessionPath string) error {
+// NewSession starts a fresh session (aborting any active run first).
+func (rt *SessionRuntime) NewSession(ctx context.Context, parentSession string) error {
+	_, err := rt.NewSessionWithHooks(ctx, parentSession)
+	return err
+}
+
+// SwitchSessionWithHooks switches to an existing session JSONL file while firing switch hooks.
+func (rt *SessionRuntime) SwitchSessionWithHooks(ctx context.Context, sessionPath string) (bool, error) {
+	if rt.extRunner != nil {
+		if res := rt.extRunner.EmitSessionBeforeSwitch(extensions.SessionBeforeSwitchEvent{
+			Reason:            "resume",
+			TargetSessionFile: sessionPath,
+		}); res != nil && res.Cancel {
+			return true, nil
+		}
+	}
+	prevFile := rt.sessionMgr.SessionFile()
 	rt.Abort(ctx)
 	if err := rt.sessionMgr.SetSessionFile(sessionPath); err != nil {
-		return err
+		return false, err
 	}
 	restored := rt.sessionMgr.BuildContext()
 	if restored.Model != nil {
@@ -1681,15 +2076,37 @@ func (rt *SessionRuntime) SwitchSession(ctx context.Context, sessionPath string)
 	} else {
 		rt.resetAgentTranscript()
 	}
-	return nil
+	if rt.extRunner != nil {
+		rt.extRunner.EmitSessionSwitch(extensions.SessionSwitchEvent{
+			Reason:              "resume",
+			PreviousSessionFile: prevFile,
+		})
+	}
+	return false, nil
 }
 
-// Fork creates a branched session from entryID (returning the selected user message text when applicable).
-func (rt *SessionRuntime) Fork(ctx context.Context, entryID string, atLeaf bool) (string, error) {
+// SwitchSession switches to an existing session JSONL file on disk.
+func (rt *SessionRuntime) SwitchSession(ctx context.Context, sessionPath string) error {
+	_, err := rt.SwitchSessionWithHooks(ctx, sessionPath)
+	return err
+}
+
+// ForkWithHooks creates a branched session from entryID while firing session_before_fork and session_fork hooks.
+func (rt *SessionRuntime) ForkWithHooks(ctx context.Context, entryID string, atLeaf bool) (string, bool, error) {
+	skipRestore := false
+	if rt.extRunner != nil {
+		if res := rt.extRunner.EmitSessionBeforeFork(extensions.SessionBeforeForkEvent{EntryID: entryID}); res != nil {
+			if res.Cancel {
+				return "", true, nil
+			}
+			skipRestore = res.SkipConversationRestore
+		}
+	}
+	prevFile := rt.sessionMgr.SessionFile()
 	rt.Abort(ctx)
 	target, ok := rt.sessionMgr.GetEntry(entryID)
 	if !ok {
-		return "", fmt.Errorf("entry not found: %s", entryID)
+		return "", false, fmt.Errorf("entry not found: %s", entryID)
 	}
 	selectedText := ""
 	branchLeaf := entryID
@@ -1698,21 +2115,35 @@ func (rt *SessionRuntime) Fork(ctx context.Context, entryID string, atLeaf bool)
 		if target.ParentID != nil {
 			branchLeaf = *target.ParentID
 		} else {
-			rt.sessionMgr.NewSession(&session.NewSessionOptions{ParentSession: rt.sessionMgr.SessionFile()})
+			rt.sessionMgr.NewSession(&session.NewSessionOptions{ParentSession: prevFile})
 			rt.resetAgentTranscript()
-			return selectedText, nil
+			if rt.extRunner != nil {
+				rt.extRunner.EmitSessionFork(extensions.SessionForkEvent{PreviousSessionFile: prevFile})
+			}
+			return selectedText, false, nil
 		}
 	}
 	if _, err := rt.sessionMgr.CreateBranchedSession(branchLeaf); err != nil {
-		return "", err
+		return "", false, err
 	}
-	restored := rt.sessionMgr.BuildContext()
-	if len(restored.Messages) > 0 {
-		rt.agent.ReplaceMessages(restored.Messages)
-	} else {
-		rt.resetAgentTranscript()
+	if !skipRestore {
+		restored := rt.sessionMgr.BuildContext()
+		if len(restored.Messages) > 0 {
+			rt.agent.ReplaceMessages(restored.Messages)
+		} else {
+			rt.resetAgentTranscript()
+		}
 	}
-	return selectedText, nil
+	if rt.extRunner != nil {
+		rt.extRunner.EmitSessionFork(extensions.SessionForkEvent{PreviousSessionFile: prevFile})
+	}
+	return selectedText, false, nil
+}
+
+// Fork creates a branched session from entryID (returning the selected user message text when applicable).
+func (rt *SessionRuntime) Fork(ctx context.Context, entryID string, atLeaf bool) (string, error) {
+	txt, _, err := rt.ForkWithHooks(ctx, entryID, atLeaf)
+	return txt, err
 }
 
 func (rt *SessionRuntime) resetAgentTranscript() {
@@ -1836,6 +2267,37 @@ func (rt *SessionRuntime) SetSessionName(name string) {
 
 // ExecuteBash runs a user-initiated `!command` / RPC `bash` command and optionally appends it to context.
 func (rt *SessionRuntime) ExecuteBash(ctx context.Context, command string, excludeFromContext bool) (BashResult, error) {
+	if rt.extRunner != nil {
+		if ubRes := rt.extRunner.EmitUserBash(extensions.UserBashEvent{
+			Command:            command,
+			ExcludeFromContext: excludeFromContext,
+			Cwd:                rt.cwd,
+		}); ubRes != nil && ubRes.Handled {
+			ec := ubRes.ExitCode
+			bashRes := BashResult{
+				Output:         ubRes.Output,
+				ExitCode:       &ec,
+				Cancelled:      ubRes.Cancelled,
+				Truncated:      ubRes.Truncated,
+				FullOutputPath: ubRes.FullOutputPath,
+			}
+			bashMsg := ai.Message{
+				Role:               ai.RoleBashExecution,
+				Command:            command,
+				Output:             ubRes.Output,
+				ExitCode:           &ec,
+				Cancelled:          ubRes.Cancelled,
+				Truncated:          ubRes.Truncated,
+				FullOutputPath:     ubRes.FullOutputPath,
+				ExcludeFromContext: excludeFromContext,
+				Timestamp:          ai.NowMillis(),
+			}
+			rt.agent.AppendMessage(bashMsg)
+			_, _ = rt.sessionMgr.AppendMessage(bashMsg)
+			return bashRes, nil
+		}
+	}
+
 	bashCtx, cancel := context.WithCancel(ctx)
 	rt.mu.Lock()
 	rt.cancelBash = cancel
@@ -2014,12 +2476,15 @@ func (rt *SessionRuntime) SetEnv(k, v string) {
 	rt.agent.SetEnv(k, v)
 }
 
-// Close aborts any active work and shuts down MCP connections cleanly.
+// Close aborts any active work, emits session_shutdown to extensions, and shuts down MCP connections cleanly.
 func (rt *SessionRuntime) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	rt.Abort(ctx)
 	rt.AbortBash()
+	if rt.extRunner != nil {
+		rt.extRunner.EmitSessionShutdown(extensions.SessionShutdownEvent{Reason: "close"})
+	}
 	if rt.unsubAgent != nil {
 		rt.unsubAgent()
 	}

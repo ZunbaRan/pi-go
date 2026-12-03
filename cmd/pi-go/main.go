@@ -18,6 +18,7 @@ import (
 	"pi-go/pkg/ai"
 	"pi-go/pkg/rpc"
 	"pi-go/pkg/runtime"
+	"pi-go/pkg/tools"
 )
 
 // Version is the target upstream Pi release version.
@@ -53,6 +54,11 @@ type cliArgs struct {
 	excludeTools        []string
 	noMCP               bool
 	noContextFiles      bool
+	noExtensions        bool
+	noSkills            bool
+	skillPaths          []string
+	noPromptTemplates   bool
+	promptPaths         []string
 	fileArgs            []string
 	messages            []string
 }
@@ -178,11 +184,21 @@ func parseCLIArgs(args []string) (cliArgs, error) {
 				out.listModelsPattern = args[i]
 			}
 
+		case arg == "--no-extensions" || arg == "-ne":
+			out.noExtensions = true
+		case arg == "--no-skills" || arg == "-ns":
+			out.noSkills = true
+		case arg == "--no-prompt-templates" || arg == "-np":
+			out.noPromptTemplates = true
+		case arg == "--skill" && i+1 < len(args):
+			i++
+			out.skillPaths = append(out.skillPaths, args[i])
+		case arg == "--prompt-template" && i+1 < len(args):
+			i++
+			out.promptPaths = append(out.promptPaths, args[i])
+
 		// Compatibility flags accepted cleanly so existing Pi host wrappers work out-of-the-box
-		case arg == "--no-extensions" || arg == "-ne" ||
-			arg == "--no-skills" || arg == "-ns" ||
-			arg == "--no-prompt-templates" || arg == "-np" ||
-			arg == "--no-themes" ||
+		case arg == "--no-themes" ||
 			arg == "--offline" ||
 			arg == "--verbose" ||
 			arg == "--approve" || arg == "-a" ||
@@ -190,7 +206,6 @@ func parseCLIArgs(args []string) (cliArgs, error) {
 			// Accepted no-op in headless pi-go
 
 		case (arg == "--models" || arg == "--extension" || arg == "-e" ||
-			arg == "--skill" || arg == "--prompt-template" ||
 			arg == "--theme" || arg == "--use-theme" || arg == "--tui-mode") && i+1 < len(args):
 			i++ // Consume value
 
@@ -265,7 +280,15 @@ func loadFileAttachments(cwd string, paths []string) (textPrefix string, images 
 		}
 		ext := strings.ToLower(filepath.Ext(resolved))
 		if mime, isImg := imageMimes[ext]; isImg {
-			images = append(images, ai.ImageBlock(base64.StdEncoding.EncodeToString(data), mime))
+			proc := tools.ProcessImage(data, mime, true, nil)
+			if proc.OK {
+				images = append(images, ai.ImageBlock(proc.Data, proc.MIMEType))
+				for _, h := range proc.Hints {
+					textParts = append(textParts, h)
+				}
+			} else {
+				images = append(images, ai.ImageBlock(base64.StdEncoding.EncodeToString(data), mime))
+			}
 		} else {
 			textParts = append(textParts, fmt.Sprintf("<file name=%q>\n%s\n</file>", p, string(data)))
 		}
@@ -385,6 +408,11 @@ func run() int {
 		AllowedTools:        parsed.tools,
 		ExcludedTools:       parsed.excludeTools,
 		NoMCP:               parsed.noMCP,
+		NoExtensions:        parsed.noExtensions,
+		NoSkills:            parsed.noSkills,
+		SkillPaths:          parsed.skillPaths,
+		NoPromptTemplates:   parsed.noPromptTemplates,
+		PromptPaths:         parsed.promptPaths,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"pi-go/pkg/ai"
+	"pi-go/pkg/skills"
 )
 
 // ContextFile represents a loaded project instruction file (AGENTS.md or CLAUDE.md).
@@ -32,9 +33,50 @@ type SystemPromptOptions struct {
 	CustomSections     map[string]string
 	Cwd                string
 	ContextFiles       []ContextFile
+	Skills             []skills.Skill
 }
 
-var contextFileCandidates = []string{"AGENTS.md", "CLAUDE.md"}
+// CloneSystemPromptOptions returns a deep mutable copy of opts so before_agent_start hooks
+// can mutate fields for a single turn without corrupting base session state.
+func CloneSystemPromptOptions(opts SystemPromptOptions) SystemPromptOptions {
+	cp := opts
+	if opts.ForceSystemPrompt != nil {
+		s := *opts.ForceSystemPrompt
+		cp.ForceSystemPrompt = &s
+	}
+	cp.SelectedTools = slices.Clone(opts.SelectedTools)
+	cp.HiddenTools = slices.Clone(opts.HiddenTools)
+	if opts.ToolSnippets != nil {
+		cp.ToolSnippets = make(map[string]string, len(opts.ToolSnippets))
+		for k, v := range opts.ToolSnippets {
+			cp.ToolSnippets[k] = v
+		}
+	} else {
+		cp.ToolSnippets = make(map[string]string)
+	}
+	if opts.ToolGuidelines != nil {
+		cp.ToolGuidelines = make(map[string][]string, len(opts.ToolGuidelines))
+		for k, v := range opts.ToolGuidelines {
+			cp.ToolGuidelines[k] = slices.Clone(v)
+		}
+	} else {
+		cp.ToolGuidelines = make(map[string][]string)
+	}
+	cp.PromptGuidelines = slices.Clone(opts.PromptGuidelines)
+	if opts.CustomSections != nil {
+		cp.CustomSections = make(map[string]string, len(opts.CustomSections))
+		for k, v := range opts.CustomSections {
+			cp.CustomSections[k] = v
+		}
+	} else {
+		cp.CustomSections = make(map[string]string)
+	}
+	cp.ContextFiles = slices.Clone(opts.ContextFiles)
+	cp.Skills = slices.Clone(opts.Skills)
+	return cp
+}
+
+var contextFileCandidates = []string{"AGENTS.override.md", "AGENTS.md", "CLAUDE.md"}
 
 func stripUTF8BOM(s string) string {
 	return strings.TrimPrefix(s, "\uFEFF")
@@ -237,6 +279,21 @@ func BuildSystemPromptSections(opts SystemPromptOptions) (orderedKeys []string, 
 			parts = append(parts, fmt.Sprintf("<project_instructions path=%q>\n%s\n</project_instructions>", cf.Path, cf.Content))
 		}
 		put("project_context", strings.Join(parts, "\n\n"))
+	}
+	if len(opts.Skills) > 0 {
+		readTool := ""
+		if slices.Contains(declared, "read") {
+			readTool = "read"
+		} else if slices.Contains(declared, "bash") {
+			readTool = "bash"
+		} else if slices.Contains(opts.SelectedTools, "read") || slices.Contains(opts.SelectedTools, "bash") {
+			readTool = "indirect"
+		}
+		if readTool != "" {
+			if skillsXML := strings.TrimSpace(skills.FormatForPrompt(opts.Skills, readTool)); skillsXML != "" {
+				put("skills", skillsXML)
+			}
+		}
 	}
 	if opts.Cwd != "" {
 		put("cwd", filepath.ToSlash(opts.Cwd))

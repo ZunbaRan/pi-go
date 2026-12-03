@@ -18,18 +18,26 @@ type UserSettings struct {
 	SteeringMode         agent.QueueMode
 	FollowUpMode         agent.QueueMode
 	SessionDir           string
+	AutoResizeImages     bool
+	Skills               []string
+	Prompts              []string
 	Compaction           compaction.Settings
 	Retry                RetrySettings
 }
 
 type rawSettingsJSON struct {
-	DefaultProvider      string `json:"defaultProvider"`
-	DefaultModel         string `json:"defaultModel"`
-	DefaultThinkingLevel string `json:"defaultThinkingLevel"`
-	SteeringMode         string `json:"steeringMode"`
-	FollowUpMode         string `json:"followUpMode"`
-	SessionDir           string `json:"sessionDir"`
-	Compaction           *struct {
+	DefaultProvider      string   `json:"defaultProvider"`
+	DefaultModel         string   `json:"defaultModel"`
+	DefaultThinkingLevel string   `json:"defaultThinkingLevel"`
+	SteeringMode         string   `json:"steeringMode"`
+	FollowUpMode         string   `json:"followUpMode"`
+	SessionDir           string   `json:"sessionDir"`
+	Skills               []string `json:"skills"`
+	Prompts              []string `json:"prompts"`
+	Images               *struct {
+		AutoResize *bool `json:"autoResize"`
+	} `json:"images"`
+	Compaction *struct {
 		Enabled          *bool `json:"enabled"`
 		ReserveTokens    *int  `json:"reserveTokens"`
 		KeepRecentTokens *int  `json:"keepRecentTokens"`
@@ -45,10 +53,11 @@ type rawSettingsJSON struct {
 // LoadUserSettings merges <agentDir>/settings.json and <cwd>/.pi/settings.json over Pi defaults.
 func LoadUserSettings(agentDir, cwd string) UserSettings {
 	out := UserSettings{
-		SteeringMode: agent.QueueOneAtATime,
-		FollowUpMode: agent.QueueOneAtATime,
-		Compaction:   compaction.DefaultSettings,
-		Retry:        DefaultRetrySettings,
+		SteeringMode:     agent.QueueOneAtATime,
+		FollowUpMode:     agent.QueueOneAtATime,
+		AutoResizeImages: true,
+		Compaction:       compaction.DefaultSettings,
+		Retry:            DefaultRetrySettings,
 	}
 
 	var paths []string
@@ -85,6 +94,15 @@ func LoadUserSettings(agentDir, cwd string) UserSettings {
 		}
 		if raw.SessionDir != "" {
 			out.SessionDir = raw.SessionDir
+		}
+		if len(raw.Skills) > 0 {
+			out.Skills = append(out.Skills, raw.Skills...)
+		}
+		if len(raw.Prompts) > 0 {
+			out.Prompts = append(out.Prompts, raw.Prompts...)
+		}
+		if raw.Images != nil && raw.Images.AutoResize != nil {
+			out.AutoResizeImages = *raw.Images.AutoResize
 		}
 		if c := raw.Compaction; c != nil {
 			if c.Enabled != nil {
