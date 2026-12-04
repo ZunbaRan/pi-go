@@ -5,10 +5,12 @@
 //   - Main session acts as a fast, non-blocking receptionist that stays responsive to user chat.
 //   - Long-running tasks are delegated via `bg_task_dispatch` (`fresh` or `fork` context mode)
 //     to isolated background `runtime.SessionRuntime` goroutines with explicit file contracts.
-//   - Live inspection (`bg_task_status`), mid-flight steering (`bg_task_steer`), and cancellation
-//     (`bg_task_cancel` / `/tasks`) are exposed as standard extension tools & slash commands.
-//   - Upon completion, workers wake up an idle main session (`TriggerTurn: true`) or queue
-//     non-disruptively behind active user chat (`DeliverAs: DeliverFollowUp`) via `pi.SendMessage`.
+//   - Zero-intrusion passive telemetry captures semantic progress (`ActiveAction`, `LastNote`,
+//     `RecentSteps`, `LiveOutputTail`) from worker events without adding progress-reporting tool
+//     overhead to the worker model.
+//   - Host UIs subscribe to real-time progress via `Controller.Subscribe` at zero LLM token cost,
+//     while the main LLM preserves 100% Prefix KV Cache via static coarse-state digests and
+//     append-only completion / watchdog anomaly notifications (`pi.SendMessage`).
 package bgworker
 
 import (
@@ -34,13 +36,21 @@ import (
 )
 
 const (
-	ExtensionName        = "bgworker"
-	LedgerEntryType      = "bgworker.task"
-	NotificationType     = "bgworker.notification"
-	EventTaskStarted     = "bgworker:started"
-	EventTaskCompleted   = "bgworker:completed"
-	DefaultMaxConcurrent = 4
-	DefaultTaskTimeout   = 15 * time.Minute
+	ExtensionName           = "bgworker"
+	LedgerEntryType         = "bgworker.task"
+	NotificationType        = "bgworker.notification"
+	AnomalyNotificationType = "bgworker.anomaly"
+	EventTaskStarted        = "bgworker:started"
+	EventTaskProgress       = "bgworker:progress"
+	EventTaskAnomaly        = "bgworker:anomaly"
+	EventTaskCompleted      = "bgworker:completed"
+
+	DefaultMaxConcurrent    = 4
+	DefaultTaskTimeout      = 15 * time.Minute
+	DefaultStallTimeout     = 2 * time.Minute
+	DefaultMaxErrorStreak   = 4
+	DefaultProgressThrottle = 150 * time.Millisecond
+	MaxRecentSteps          = 8
 )
 
 // TaskStatus describes the lifecycle state of a background task.
@@ -62,25 +72,60 @@ const (
 	ModeFork  ContextMode = "fork"
 )
 
+// ProgressEventType categorizes real-time updates delivered to Controller.Subscribe listeners.
+type ProgressEventType string
+
+const (
+	ProgressStarted   ProgressEventType = "started"
+	ProgressUpdated   ProgressEventType = "progress"
+	ProgressAnomaly   ProgressEventType = "anomaly"
+	ProgressCompleted ProgressEventType = "completed"
+)
+
+// ProgressEvent is emitted to host UI/programmatic subscribers via Controller.Subscribe.
+type ProgressEvent struct {
+	Type     ProgressEventType `json:"type"`
+	Reason   string            `json:"reason,omitempty"`
+	Snapshot TaskSnapshot      `json:"snapshot"`
+}
+
+// StepRecord summarizes a single completed tool execution step inside a background worker.
+type StepRecord struct {
+	Tool       string `json:"tool"`
+	Action     string `json:"action"`
+	StartedAt  int64  `json:"startedAtMs"`
+	DurationMs int64  `json:"durationMs,omitempty"`
+	IsError    bool   `json:"isError,omitempty"`
+	ErrorHint  string `json:"errorHint,omitempty"`
+}
+
 // TaskSnapshot is a serializable point-in-time view of a background task.
 type TaskSnapshot struct {
-	ID            string     `json:"id"`
-	Title         string     `json:"title"`
-	Mode          ContextMode `json:"mode"`
-	Status        TaskStatus `json:"status"`
-	Model         string     `json:"model,omitempty"`
-	OutputFile    string     `json:"outputFile"`
-	SessionFile   string     `json:"sessionFile,omitempty"`
-	ActiveTool    string     `json:"activeTool,omitempty"`
-	ToolCallCount int        `json:"toolCallCount"`
-	TurnCount     int        `json:"turnCount"`
-	TotalTokens   int        `json:"totalTokens"`
-	CreatedAtMs   int64      `json:"createdAtMs"`
-	StartedAtMs   int64      `json:"startedAtMs,omitempty"`
-	EndedAtMs     int64      `json:"endedAtMs,omitempty"`
-	ElapsedMs     int64      `json:"elapsedMs"`
-	Summary       string     `json:"summary,omitempty"`
-	Error         string     `json:"error,omitempty"`
+	ID                string       `json:"id"`
+	Title             string       `json:"title"`
+	Mode              ContextMode  `json:"mode"`
+	Status            TaskStatus   `json:"status"`
+	Model             string       `json:"model,omitempty"`
+	OutputFile        string       `json:"outputFile"`
+	SessionFile       string       `json:"sessionFile,omitempty"`
+	ActiveTool        string       `json:"activeTool,omitempty"`
+	ActiveAction      string       `json:"activeAction,omitempty"`
+	LastNote          string       `json:"lastNote,omitempty"`
+	LiveOutputTail    string       `json:"liveOutputTail,omitempty"`
+	RecentSteps       []StepRecord `json:"recentSteps,omitempty"`
+	ConsecutiveErrors int          `json:"consecutiveErrors,omitempty"`
+	ToolCallCount     int          `json:"toolCallCount"`
+	TurnCount         int          `json:"turnCount"`
+	TotalTokens       int          `json:"totalTokens"`
+	CreatedAtMs       int64        `json:"createdAtMs"`
+	StartedAtMs       int64        `json:"startedAtMs,omitempty"`
+	LastActivityAtMs  int64        `json:"lastActivityAtMs,omitempty"`
+	IdleMs            int64        `json:"idleMs,omitempty"`
+	EndedAtMs         int64        `json:"endedAtMs,omitempty"`
+	ElapsedMs         int64        `json:"elapsedMs"`
+	Anomaly           string       `json:"anomaly,omitempty"`
+	Summary           string       `json:"summary,omitempty"`
+	Error             string       `json:"error,omitempty"`
 }
 
 // Options configures the Background Worker extension.
@@ -89,6 +134,16 @@ type Options struct {
 	MaxConcurrency int
 	// DefaultTimeout bounds each background worker execution (default: 15m).
 	DefaultTimeout time.Duration
+	// StallTimeout triggers a one-shot watchdog anomaly wakeup if a running worker produces zero
+	// LLM token deltas and zero streaming tool output for this duration (default: 2m).
+	StallTimeout time.Duration
+	// MaxErrorStreak triggers a one-shot watchdog anomaly wakeup when a worker hits this many
+	// consecutive failed tool calls in a row (default: 4).
+	MaxErrorStreak int
+	// DisableWatchdog disables automatic stall and error-streak anomaly notifications when true.
+	DisableWatchdog bool
+	// ProgressThrottle bounds high-frequency streaming output callbacks on Subscribe (default: 150ms).
+	ProgressThrottle time.Duration
 	// ArtifactDir overrides the root directory for task workspaces & child session files
 	// (defaults to <cwd>/.pi/bgworker).
 	ArtifactDir string
@@ -111,47 +166,71 @@ type Options struct {
 	CustomTools     []agent.Tool
 	// StreamFn optionally overrides the LLM stream function for deterministic testing.
 	StreamFn ai.StreamFn
-	// AutoWakeup controls whether completed tasks automatically trigger/followUp the main session
-	// via pi.SendMessage(..., { TriggerTurn: true, DeliverAs: FollowUp }). Defaults to true when nil.
+	// AutoWakeup controls whether completed tasks (and watchdog anomalies) automatically
+	// trigger/followUp the main session via pi.SendMessage(..., { TriggerTurn: true, DeliverAs: FollowUp }).
+	// Defaults to true when nil.
 	AutoWakeup *bool
 }
 
+type activeStepMeta struct {
+	action    string
+	startedAt int64
+}
+
 type taskRecord struct {
-	mu          sync.Mutex
-	snap        TaskSnapshot
-	prompt      string
-	workerRT    *runtime.SessionRuntime
-	cancel      context.CancelFunc
-	doneCh      chan struct{}
-	suppressNot bool
+	mu               sync.Mutex
+	snap             TaskSnapshot
+	prompt           string
+	workerRT         *runtime.SessionRuntime
+	cancel           context.CancelFunc
+	doneCh           chan struct{}
+	suppressNot      bool
+	activeSteps      map[string]activeStepMeta
+	lastStreamEmitMs int64
+	stallAlerted     bool
+	errorAlerted     bool
 }
 
 func (r *taskRecord) snapshot() TaskSnapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.snapshotLocked(ai.NowMillis())
+}
+
+func (r *taskRecord) snapshotLocked(now int64) TaskSnapshot {
 	cp := r.snap
-	now := ai.NowMillis()
+	if len(r.snap.RecentSteps) > 0 {
+		cp.RecentSteps = slices.Clone(r.snap.RecentSteps)
+	}
 	switch {
 	case cp.StartedAtMs > 0 && cp.EndedAtMs > 0:
 		cp.ElapsedMs = cp.EndedAtMs - cp.StartedAtMs
+		cp.IdleMs = 0
 	case cp.StartedAtMs > 0:
-		cp.ElapsedMs = now - cp.StartedAtMs
+		cp.ElapsedMs = max(0, now-cp.StartedAtMs)
+		if cp.LastActivityAtMs > 0 {
+			cp.IdleMs = max(0, now-cp.LastActivityAtMs)
+		}
 	}
 	return cp
 }
 
 // Controller exposes programmatic host access to the background task pool in addition to LLM tools.
 type Controller struct {
-	opts      Options
-	pi        extensions.API
-	sem       chan struct{}
-	seq       atomic.Uint64
-	shutting  atomic.Bool
-	wg        sync.WaitGroup
+	opts     Options
+	pi       extensions.API
+	sem      chan struct{}
+	seq      atomic.Uint64
+	shutting atomic.Bool
+	wg       sync.WaitGroup
 
 	mu    sync.RWMutex
 	tasks map[string]*taskRecord
 	order []string
+
+	subMu  sync.RWMutex
+	nextID int
+	subs   map[int]func(ProgressEvent)
 }
 
 // New creates a standard `extensions.InlineExtension` registering the Background Worker suite.
@@ -161,19 +240,28 @@ func New(opts Options) extensions.InlineExtension {
 }
 
 // NewWithController creates both the `extensions.InlineExtension` and its `*Controller` handle
-// so host applications (such as desktop UIs) can also inspect or cancel tasks directly in Go.
+// so host applications (such as desktop UIs) can subscribe to live progress, inspect, steer, or cancel tasks directly in Go.
 func NewWithController(opts Options) (extensions.InlineExtension, *Controller) {
-	maxConc := opts.MaxConcurrency
-	if maxConc <= 0 {
-		maxConc = DefaultMaxConcurrent
+	if opts.MaxConcurrency <= 0 {
+		opts.MaxConcurrency = DefaultMaxConcurrent
 	}
 	if opts.DefaultTimeout <= 0 {
 		opts.DefaultTimeout = DefaultTaskTimeout
 	}
+	if opts.StallTimeout <= 0 {
+		opts.StallTimeout = DefaultStallTimeout
+	}
+	if opts.MaxErrorStreak <= 0 {
+		opts.MaxErrorStreak = DefaultMaxErrorStreak
+	}
+	if opts.ProgressThrottle <= 0 {
+		opts.ProgressThrottle = DefaultProgressThrottle
+	}
 	ctrl := &Controller{
 		opts:  opts,
-		sem:   make(chan struct{}, maxConc),
+		sem:   make(chan struct{}, opts.MaxConcurrency),
 		tasks: make(map[string]*taskRecord),
+		subs:  make(map[int]func(ProgressEvent)),
 	}
 
 	ext := extensions.NewExtension(ExtensionName, func(pi extensions.API) error {
@@ -184,6 +272,51 @@ func NewWithController(opts Options) (extensions.InlineExtension, *Controller) {
 		return nil
 	})
 	return ext, ctrl
+}
+
+// Subscribe registers a real-time listener for background task lifecycle, progress, and anomaly events.
+// Calling the returned function unsubscribes the listener.
+func (c *Controller) Subscribe(fn func(ProgressEvent)) func() {
+	if fn == nil {
+		return func() {}
+	}
+	c.subMu.Lock()
+	c.nextID++
+	id := c.nextID
+	c.subs[id] = fn
+	c.subMu.Unlock()
+
+	return func() {
+		c.subMu.Lock()
+		delete(c.subs, id)
+		c.subMu.Unlock()
+	}
+}
+
+func (c *Controller) emitProgress(ev ProgressEvent) {
+	c.subMu.RLock()
+	listeners := make([]func(ProgressEvent), 0, len(c.subs))
+	for _, fn := range c.subs {
+		listeners = append(listeners, fn)
+	}
+	c.subMu.RUnlock()
+
+	for _, fn := range listeners {
+		fn(ev)
+	}
+
+	if c.pi != nil && !c.shutting.Load() {
+		switch ev.Type {
+		case ProgressStarted:
+			c.pi.Events().Emit(EventTaskStarted, ev.Snapshot)
+		case ProgressUpdated:
+			c.pi.Events().Emit(EventTaskProgress, ev)
+		case ProgressAnomaly:
+			c.pi.Events().Emit(EventTaskAnomaly, ev)
+		case ProgressCompleted:
+			c.pi.Events().Emit(EventTaskCompleted, ev.Snapshot)
+		}
+	}
 }
 
 // Snapshots returns point-in-time snapshots of all tasks in creation order.
@@ -236,7 +369,7 @@ func (c *Controller) registerTools(pi extensions.API) {
 		Tool: agent.Tool{
 			Name:          "bg_task_dispatch",
 			Label:         "bg_task_dispatch",
-			Description:   "Dispatch a long-running research, coding, or analysis task to an isolated background worker session so the main conversation stays immediately responsive. Returns a task_id and output_file path right away; you will receive an automatic notification message when the worker finishes.",
+			Description:   "Dispatch a long-running research, coding, or analysis task to an isolated background worker session so the main conversation stays immediately responsive. Returns a task_id and output_file path right away; you will receive an automatic notification message when the worker finishes or needs attention.",
 			PromptSnippet: "Delegate long-running work to a non-blocking background worker",
 			PromptGuidelines: []string{
 				"When a user asks for a heavy multi-step task while chatting (or wants work done in the background), dispatch it with bg_task_dispatch and reply concisely without blocking.",
@@ -330,8 +463,8 @@ func (c *Controller) registerTools(pi extensions.API) {
 		Tool: agent.Tool{
 			Name:          "bg_task_status",
 			Label:         "bg_task_status",
-			Description:   "Check the live status, active tool, token usage, elapsed time, and deliverable path of one or all background tasks.",
-			PromptSnippet: "Inspect live status of background tasks",
+			Description:   "Check live semantic progress of one or all background tasks, including current action, worker's latest note, recent step history, live command output tail, elapsed/idle time, and deliverable path.",
+			PromptSnippet: "Inspect live progress and recent steps of background tasks",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -351,8 +484,9 @@ func (c *Controller) registerTools(pi extensions.API) {
 					return agent.ToolResult{}, fmt.Errorf("background task %q not found", taskID)
 				}
 				b, _ := json.MarshalIndent(snap, "", "  ")
+				text := formatSnapshotBrief(snap) + "\n\n" + string(b)
 				return agent.ToolResult{
-					Content:           []ai.ContentBlock{ai.TextBlock(string(b))},
+					Content:           []ai.ContentBlock{ai.TextBlock(text)},
 					Details:           snap,
 					StructuredContent: snap,
 				}, nil
@@ -361,9 +495,14 @@ func (c *Controller) registerTools(pi extensions.API) {
 			if len(snaps) == 0 {
 				return agent.TextToolResult("No background tasks have been dispatched in this session."), nil
 			}
+			var briefs []string
+			for _, s := range snaps {
+				briefs = append(briefs, formatSnapshotBrief(s))
+			}
 			b, _ := json.MarshalIndent(snaps, "", "  ")
+			text := strings.Join(briefs, "\n") + "\n\n" + string(b)
 			return agent.ToolResult{
-				Content:           []ai.ContentBlock{ai.TextBlock(string(b))},
+				Content:           []ai.ContentBlock{ai.TextBlock(text)},
 				Details:           map[string]any{"tasks": snaps},
 				StructuredContent: snaps,
 			}, nil
@@ -441,6 +580,23 @@ func (c *Controller) registerTools(pi extensions.API) {
 	})
 }
 
+func formatSnapshotBrief(s TaskSnapshot) string {
+	line := fmt.Sprintf("[%s] %s (%s, %dms, turns=%d, tools=%d)",
+		s.ID, s.Title, s.Status, s.ElapsedMs, s.TurnCount, s.ToolCallCount)
+	if s.ActiveAction != "" {
+		line += " | active: " + s.ActiveAction
+	} else if s.ActiveTool != "" {
+		line += " | active: " + s.ActiveTool
+	}
+	if s.LastNote != "" {
+		line += " | note: " + clipSummary(s.LastNote, 100)
+	}
+	if s.Anomaly != "" {
+		line += " | ANOMALY: " + s.Anomaly
+	}
+	return line
+}
+
 func (c *Controller) registerCommands(pi extensions.API) {
 	pi.RegisterCommand("tasks", extensions.CommandDefinition{
 		Description:  "List or cancel background worker tasks (/tasks or /tasks cancel <id|all>)",
@@ -463,7 +619,7 @@ func (c *Controller) registerCommands(pi extensions.API) {
 			}
 			var lines []string
 			for _, s := range snaps {
-				lines = append(lines, fmt.Sprintf("%s [%s] %s (%dms) -> %s", s.ID, s.Status, s.Title, s.ElapsedMs, s.OutputFile))
+				lines = append(lines, formatSnapshotBrief(s)+" -> "+s.OutputFile)
 			}
 			ctx.UI().Notify(strings.Join(lines, "\n"), "info")
 			return nil
@@ -492,6 +648,8 @@ func (c *Controller) registerHooks(pi extensions.API) {
 			// Any task persisted as running/queued from a dead process is marked interrupted on reload
 			if snap.Status == StatusRunning || snap.Status == StatusQueued {
 				snap.Status = StatusCancelled
+				snap.ActiveTool = ""
+				snap.ActiveAction = ""
 				if snap.Error == "" {
 					snap.Error = "interrupted by previous session exit"
 				}
@@ -528,6 +686,11 @@ func (c *Controller) registerHooks(pi extensions.API) {
 		return nil
 	})
 
+	// KV-Cache-Friendly Static Coarse Digest:
+	// Intentionally omits volatile per-second fields (ElapsedMs, ActiveTool, TokenCount) so that
+	// while tasks remain in the same coarse lifecycle Status, CustomSections["background_tasks"]
+	// stays byte-for-byte identical across user turns -> zero extra system delta entries and 100%
+	// Prefix KV Cache hit! Fine-grained live telemetry is fetched on-demand via `bg_task_status`.
 	pi.OnBeforeAgentStart(func(_ extensions.Context, ev extensions.BeforeAgentStartEvent) (*extensions.BeforeAgentStartResult, error) {
 		if ev.SystemPromptOptions == nil {
 			return nil, nil
@@ -537,13 +700,9 @@ func (c *Controller) registerHooks(pi extensions.API) {
 			return nil, nil
 		}
 		var lines []string
-		lines = append(lines, "Current background tasks in this session:")
+		lines = append(lines, "Current background tasks in this session (call bg_task_status for live step-by-step progress & logs):")
 		for _, s := range snaps {
-			line := fmt.Sprintf("- %s [%s] %q -> output: %s", s.ID, s.Status, s.Title, s.OutputFile)
-			if s.Status == StatusRunning && s.ActiveTool != "" {
-				line += fmt.Sprintf(" (running tool: %s)", s.ActiveTool)
-			}
-			lines = append(lines, line)
+			lines = append(lines, fmt.Sprintf("- %s [%s] %q -> output: %s", s.ID, s.Status, s.Title, s.OutputFile))
 		}
 		if ev.SystemPromptOptions.CustomSections == nil {
 			ev.SystemPromptOptions.CustomSections = make(map[string]string)
@@ -669,17 +828,19 @@ func (c *Controller) dispatch(extCtx extensions.Context, req dispatchRequest) (T
 
 	rec := &taskRecord{
 		snap: TaskSnapshot{
-			ID:          taskID,
-			Title:       req.title,
-			Mode:        req.mode,
-			Status:      StatusQueued,
-			Model:       modelLabel,
-			OutputFile:  outputFile,
-			CreatedAtMs: now,
+			ID:               taskID,
+			Title:            req.title,
+			Mode:             req.mode,
+			Status:           StatusQueued,
+			Model:            modelLabel,
+			OutputFile:       outputFile,
+			CreatedAtMs:      now,
+			LastActivityAtMs: now,
 		},
-		prompt: req.prompt,
-		cancel: cancelWorker,
-		doneCh: make(chan struct{}),
+		prompt:      req.prompt,
+		cancel:      cancelWorker,
+		doneCh:      make(chan struct{}),
+		activeSteps: make(map[string]activeStepMeta),
 	}
 
 	c.mu.Lock()
@@ -690,8 +851,12 @@ func (c *Controller) dispatch(extCtx extensions.Context, req dispatchRequest) (T
 	initSnap := rec.snapshot()
 	if c.pi != nil {
 		c.pi.AppendEntry(LedgerEntryType, initSnap)
-		c.pi.Events().Emit(EventTaskStarted, initSnap)
 	}
+	c.emitProgress(ProgressEvent{
+		Type:     ProgressStarted,
+		Reason:   "queued",
+		Snapshot: initSnap,
+	})
 
 	c.wg.Add(1)
 	go c.runWorker(workerCtx, rec, workerSpawnSpec{
@@ -800,36 +965,193 @@ func (c *Controller) runWorker(ctx context.Context, rec *taskRecord, spec worker
 		}
 	}
 
+	nowStart := ai.NowMillis()
 	sessFile := workerRT.SessionManager().SessionFile()
 	rec.mu.Lock()
 	rec.workerRT = workerRT
 	rec.snap.Status = StatusRunning
-	rec.snap.StartedAtMs = ai.NowMillis()
+	rec.snap.StartedAtMs = nowStart
+	rec.snap.LastActivityAtMs = nowStart
 	rec.snap.SessionFile = sessFile
+	startSnap := rec.snapshotLocked(nowStart)
 	rec.mu.Unlock()
+
+	c.emitProgress(ProgressEvent{
+		Type:     ProgressStarted,
+		Reason:   "running",
+		Snapshot: startSnap,
+	})
+
+	// Launch idle-aware stall watchdog for this running worker unless disabled
+	stopWatchdog := make(chan struct{})
+	defer close(stopWatchdog)
+	if !c.opts.DisableWatchdog && c.opts.StallTimeout > 0 {
+		go c.runStallWatchdog(ctx, stopWatchdog, rec)
+	}
+
+	throttleMs := c.opts.ProgressThrottle.Milliseconds()
 
 	unsub := workerRT.Subscribe(func(ev runtime.SessionEvent) {
 		if ev.AgentEvent == nil {
 			return
 		}
 		aev := ev.AgentEvent
+		now := ai.NowMillis()
+
+		var (
+			emitEv      *ProgressEvent
+			anomalyText string
+		)
+
 		rec.mu.Lock()
+		// Any token delta, thinking delta, or tool lifecycle event proves the worker is actively progressing!
+		rec.snap.LastActivityAtMs = now
+		if rec.stallAlerted {
+			rec.stallAlerted = false
+			if strings.HasPrefix(rec.snap.Anomaly, "stalled:") {
+				rec.snap.Anomaly = ""
+			}
+		}
+
 		switch aev.Type {
 		case agent.EventTurnStart:
 			rec.snap.TurnCount++
+
+		case agent.EventMessageUpdate:
+			// Refresh LastActivityAtMs (done above) so long reasoning / generation never false-triggers stall watchdog!
+
+		case agent.EventMessageEnd:
+			if aev.Message != nil {
+				if aev.Message.Usage != nil {
+					rec.snap.TotalTokens += aev.Message.Usage.TotalTokens
+				}
+				if aev.Message.Role == ai.RoleAssistant {
+					if note := cleanNote(aev.Message.TextContent(), 240); note != "" {
+						rec.snap.LastNote = note
+						snap := rec.snapshotLocked(now)
+						emitEv = &ProgressEvent{
+							Type:     ProgressUpdated,
+							Reason:   "assistant_note",
+							Snapshot: snap,
+						}
+					}
+				}
+			}
+
 		case agent.EventToolExecutionStart:
+			action := summarizeToolAction(aev.ToolName, aev.Args, spec.cwd)
 			rec.snap.ActiveTool = aev.ToolName
+			rec.snap.ActiveAction = action
+			rec.snap.LiveOutputTail = ""
 			rec.snap.ToolCallCount++
+			rec.activeSteps[aev.ToolCallID] = activeStepMeta{
+				action:    action,
+				startedAt: now,
+			}
+			snap := rec.snapshotLocked(now)
+			emitEv = &ProgressEvent{
+				Type:     ProgressUpdated,
+				Reason:   "tool_start",
+				Snapshot: snap,
+			}
+
+		case agent.EventToolExecutionUpdate:
+			if aev.PartialResult != nil {
+				if tail := extractOutputTail(aev.PartialResult.Content, 6, 500); tail != "" {
+					rec.snap.LiveOutputTail = tail
+					if now-rec.lastStreamEmitMs >= throttleMs {
+						rec.lastStreamEmitMs = now
+						snap := rec.snapshotLocked(now)
+						emitEv = &ProgressEvent{
+							Type:     ProgressUpdated,
+							Reason:   "tool_output",
+							Snapshot: snap,
+						}
+					}
+				}
+			}
+
 		case agent.EventToolExecutionEnd:
+			meta := rec.activeSteps[aev.ToolCallID]
+			delete(rec.activeSteps, aev.ToolCallID)
+			action := meta.action
+			if action == "" {
+				action = summarizeToolAction(aev.ToolName, aev.Args, spec.cwd)
+			}
+			startedAt := meta.startedAt
+			if startedAt == 0 {
+				startedAt = now
+			}
+			dur := max(int64(0), now-startedAt)
+			if aev.DurationMs != nil && *aev.DurationMs >= 0 {
+				dur = *aev.DurationMs
+			}
+
+			var resultText string
+			if aev.Result != nil {
+				resultText = extractResultText(aev.Result.Content)
+				if tail := extractOutputTail(aev.Result.Content, 6, 500); tail != "" {
+					rec.snap.LiveOutputTail = tail
+				}
+			}
+
+			step := StepRecord{
+				Tool:       aev.ToolName,
+				Action:     action,
+				StartedAt:  startedAt,
+				DurationMs: dur,
+				IsError:    aev.IsError,
+			}
+			if aev.IsError {
+				step.ErrorHint = firstLineClip(resultText, 160)
+				rec.snap.ConsecutiveErrors++
+				if !c.opts.DisableWatchdog && c.opts.MaxErrorStreak > 0 &&
+					rec.snap.ConsecutiveErrors >= c.opts.MaxErrorStreak && !rec.errorAlerted {
+					rec.errorAlerted = true
+					rec.snap.Anomaly = fmt.Sprintf("error_streak: %d consecutive failed tool calls (latest: %s -> %s)",
+						rec.snap.ConsecutiveErrors, action, nonEmpty(step.ErrorHint, "tool error"))
+					anomalyText = rec.snap.Anomaly
+				}
+			} else {
+				rec.snap.ConsecutiveErrors = 0
+				rec.errorAlerted = false
+				if strings.HasPrefix(rec.snap.Anomaly, "error_streak:") {
+					rec.snap.Anomaly = ""
+				}
+			}
+
+			rec.snap.RecentSteps = append(rec.snap.RecentSteps, step)
+			if len(rec.snap.RecentSteps) > MaxRecentSteps {
+				rec.snap.RecentSteps = slices.Clone(rec.snap.RecentSteps[len(rec.snap.RecentSteps)-MaxRecentSteps:])
+			}
 			if rec.snap.ActiveTool == aev.ToolName {
 				rec.snap.ActiveTool = ""
+				rec.snap.ActiveAction = ""
 			}
-		case agent.EventMessageEnd:
-			if aev.Message != nil && aev.Message.Usage != nil {
-				rec.snap.TotalTokens += aev.Message.Usage.TotalTokens
+
+			snap := rec.snapshotLocked(now)
+			if anomalyText != "" {
+				emitEv = &ProgressEvent{
+					Type:     ProgressAnomaly,
+					Reason:   "error_streak",
+					Snapshot: snap,
+				}
+			} else {
+				emitEv = &ProgressEvent{
+					Type:     ProgressUpdated,
+					Reason:   "tool_end",
+					Snapshot: snap,
+				}
 			}
 		}
 		rec.mu.Unlock()
+
+		if emitEv != nil {
+			c.emitProgress(*emitEv)
+		}
+		if anomalyText != "" {
+			c.notifyWatchdogAnomaly(emitEv.Snapshot)
+		}
 	})
 	defer unsub()
 
@@ -883,26 +1205,125 @@ func (c *Controller) runWorker(ctx context.Context, rec *taskRecord, spec worker
 	c.finalizeTask(rec, StatusCompleted, clipSummary(finalText, 1200), "")
 }
 
+func (c *Controller) runStallWatchdog(ctx context.Context, stop <-chan struct{}, rec *taskRecord) {
+	tickDur := c.opts.StallTimeout / 3
+	if tickDur < 25*time.Millisecond {
+		tickDur = 25 * time.Millisecond
+	}
+	if tickDur > 5*time.Second {
+		tickDur = 5 * time.Second
+	}
+	ticker := time.NewTicker(tickDur)
+	defer ticker.Stop()
+
+	stallMs := c.opts.StallTimeout.Milliseconds()
+	if stallMs <= 0 {
+		stallMs = 1
+	}
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			now := ai.NowMillis()
+			var alertSnap *TaskSnapshot
+
+			rec.mu.Lock()
+			if rec.snap.Status == StatusRunning && !rec.stallAlerted && rec.snap.LastActivityAtMs > 0 {
+				idle := now - rec.snap.LastActivityAtMs
+				if idle >= stallMs {
+					rec.stallAlerted = true
+					activeDesc := nonEmpty(rec.snap.ActiveAction, nonEmpty(rec.snap.ActiveTool, "awaiting model stream"))
+					rec.snap.Anomaly = fmt.Sprintf("stalled: no token or tool output for %dms (active: %s)", idle, activeDesc)
+					s := rec.snapshotLocked(now)
+					alertSnap = &s
+				}
+			}
+			rec.mu.Unlock()
+
+			if alertSnap != nil {
+				c.emitProgress(ProgressEvent{
+					Type:     ProgressAnomaly,
+					Reason:   "stall",
+					Snapshot: *alertSnap,
+				})
+				c.notifyWatchdogAnomaly(*alertSnap)
+			}
+		}
+	}
+}
+
+func (c *Controller) notifyWatchdogAnomaly(snap TaskSnapshot) {
+	if c.pi == nil || c.shutting.Load() {
+		return
+	}
+	autoWake := true
+	if c.opts.AutoWakeup != nil {
+		autoWake = *c.opts.AutoWakeup
+	}
+	if !autoWake {
+		return
+	}
+
+	var msg strings.Builder
+	fmt.Fprintf(&msg, "[Background Task %s ANOMALY] %q (elapsed: %dms, turns: %d, tools: %d)\n",
+		snap.ID, snap.Title, snap.ElapsedMs, snap.TurnCount, snap.ToolCallCount)
+	fmt.Fprintf(&msg, "Anomaly: %s\n", snap.Anomaly)
+	if snap.LastNote != "" {
+		fmt.Fprintf(&msg, "Latest worker note: %s\n", snap.LastNote)
+	}
+	if snap.LiveOutputTail != "" {
+		fmt.Fprintf(&msg, "Recent output tail:\n%s\n", snap.LiveOutputTail)
+	}
+	fmt.Fprintf(&msg, "Action options: call bg_task_status(task_id=%q) to inspect, bg_task_steer(task_id=%q, ...) to guide/unblock, or bg_task_cancel(task_id=%q) to abort.",
+		snap.ID, snap.ID, snap.ID)
+
+	// Append-only tail message: preserves 100% Prefix KV Cache on the main session!
+	c.pi.SendMessage(extensions.CustomMessage{
+		CustomType: AnomalyNotificationType,
+		Content:    msg.String(),
+		Display:    true,
+		Details:    snap,
+	}, &extensions.SendMessageOptions{
+		TriggerTurn: extensions.BoolPtr(true),
+		DeliverAs:   extensions.DeliverFollowUp,
+	})
+}
+
 func (c *Controller) finalizeTask(rec *taskRecord, status TaskStatus, summary, errMsg string) {
+	now := ai.NowMillis()
 	rec.mu.Lock()
 	rec.snap.Status = status
 	rec.snap.ActiveTool = ""
-	rec.snap.EndedAtMs = ai.NowMillis()
+	rec.snap.ActiveAction = ""
+	rec.snap.EndedAtMs = now
 	if rec.snap.StartedAtMs > 0 {
 		rec.snap.ElapsedMs = rec.snap.EndedAtMs - rec.snap.StartedAtMs
 	}
 	rec.snap.Summary = summary
 	rec.snap.Error = errMsg
+	if status == StatusCompleted {
+		rec.snap.Anomaly = ""
+	}
 	suppress := rec.suppressNot
-	snap := rec.snap
+	snap := rec.snapshotLocked(now)
 	rec.mu.Unlock()
+
+	if c.pi != nil && !c.shutting.Load() {
+		c.pi.AppendEntry(LedgerEntryType, snap)
+	}
+	c.emitProgress(ProgressEvent{
+		Type:     ProgressCompleted,
+		Reason:   string(status),
+		Snapshot: snap,
+	})
 
 	if c.pi == nil || c.shutting.Load() {
 		return
 	}
-
-	c.pi.AppendEntry(LedgerEntryType, snap)
-	c.pi.Events().Emit(EventTaskCompleted, snap)
 
 	autoWake := true
 	if c.opts.AutoWakeup != nil {
@@ -925,7 +1346,7 @@ func (c *Controller) finalizeTask(rec *taskRecord, status TaskStatus, summary, e
 		fmt.Fprintf(&receipt, "\nWorker Executive Summary:\n%s", snap.Summary)
 	}
 
-	// Reactive Inbox Wakeup:
+	// Reactive Inbox Wakeup (Append-only tail message -> 100% Prefix KV Cache hit):
 	// - If main receptionist session is Idle -> TriggerTurn: true starts a new turn immediately!
 	// - If main receptionist session is Busy -> DeliverAs: DeliverFollowUp queues non-disruptively!
 	c.pi.SendMessage(extensions.CustomMessage{
@@ -939,7 +1360,8 @@ func (c *Controller) finalizeTask(rec *taskRecord, status TaskStatus, summary, e
 	})
 }
 
-// SteerTask injects mid-flight steering or follow-up guidance into a running worker.
+// SteerTask injects mid-flight steering or follow-up guidance into a running worker
+// and resets watchdog alert cooldowns so future anomalies are reported freshly.
 func (c *Controller) SteerTask(taskID, message, delivery string) error {
 	c.mu.RLock()
 	rec, ok := c.tasks[taskID]
@@ -950,6 +1372,12 @@ func (c *Controller) SteerTask(taskID, message, delivery string) error {
 	rec.mu.Lock()
 	wrt := rec.workerRT
 	st := rec.snap.Status
+	if st == StatusRunning {
+		rec.stallAlerted = false
+		rec.errorAlerted = false
+		rec.snap.Anomaly = ""
+		rec.snap.LastActivityAtMs = ai.NowMillis()
+	}
 	rec.mu.Unlock()
 
 	if wrt == nil || st != StatusRunning {
@@ -1002,6 +1430,87 @@ func (c *Controller) Cancel(taskID string, all bool, suppressNotification bool) 
 	}
 	sort.Strings(cancelled)
 	return cancelled
+}
+
+func summarizeToolAction(toolName string, rawArgs any, cwd string) string {
+	args, _ := rawArgs.(map[string]any)
+	if args == nil {
+		return toolName
+	}
+	relOrClean := func(p string) string {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return ""
+		}
+		if cwd != "" && filepath.IsAbs(p) {
+			if rel, err := filepath.Rel(cwd, p); err == nil && !strings.HasPrefix(rel, "..") {
+				return rel
+			}
+		}
+		return p
+	}
+	switch toolName {
+	case "read", "write", "edit":
+		if p, _ := args["path"].(string); p != "" {
+			return toolName + " " + relOrClean(p)
+		}
+	case "bash":
+		if cmd, _ := args["command"].(string); cmd != "" {
+			return "bash: " + firstLineClip(cmd, 80)
+		}
+	case "tool_search":
+		if q, _ := args["query"].(string); q != "" {
+			return "tool_search: " + firstLineClip(q, 60)
+		}
+	}
+	for _, key := range []string{"path", "command", "query", "uri", "name"} {
+		if v, _ := args[key].(string); strings.TrimSpace(v) != "" {
+			return toolName + " " + firstLineClip(v, 70)
+		}
+	}
+	return toolName
+}
+
+func extractResultText(blocks []ai.ContentBlock) string {
+	var sb strings.Builder
+	for _, b := range blocks {
+		if b.Type == ai.ContentText && b.Text != "" {
+			if sb.Len() > 0 {
+				sb.WriteByte('\n')
+			}
+			sb.WriteString(b.Text)
+		}
+	}
+	return sb.String()
+}
+
+func extractOutputTail(blocks []ai.ContentBlock, maxLines, maxRunes int) string {
+	raw := strings.TrimSpace(extractResultText(blocks))
+	if raw == "" {
+		return ""
+	}
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	joined := strings.TrimSpace(strings.Join(lines, "\n"))
+	return clipSummary(joined, maxRunes)
+}
+
+func cleanNote(s string, maxRunes int) string {
+	collapsed := strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+	if collapsed == "" {
+		return ""
+	}
+	return clipSummary(collapsed, maxRunes)
+}
+
+func firstLineClip(s string, maxRunes int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n"))
+	if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+		s = strings.TrimSpace(s[:nl])
+	}
+	return clipSummary(s, maxRunes)
 }
 
 func clipSummary(s string, maxRunes int) string {

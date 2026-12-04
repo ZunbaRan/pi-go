@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"pi-go/ext/bgworker"
+	"pi-go/pkg/agent"
 	"pi-go/pkg/ai"
 	"pi-go/pkg/extensions"
 	"pi-go/pkg/runtime"
@@ -407,3 +408,271 @@ func TestBgWorkerBusyFollowUpQueueSteerAndCancelRace(t *testing.T) {
 		t.Errorf("expected %s status=cancelled, got %+v", slowID, snapSlow)
 	}
 }
+
+func TestBgWorkerPassiveProgressSubscribeWatchdogAndKVCacheStability(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	work := t.TempDir()
+	agentDir := filepath.Join(work, "agent")
+	sessDir := filepath.Join(work, "sessions")
+	_ = os.MkdirAll(agentDir, 0o700)
+
+	// Custom worker tool that streams partial output, fails twice (testing MaxErrorStreak=2), then stalls silently!
+	var stepAttempt atomic.Int32
+	streamingTool := agent.Tool{
+		Name:        "run_pipeline_step",
+		Label:       "run_pipeline_step",
+		Description: "Simulates streaming output, error streak, and silent stall",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"path": map[string]any{"type": "string"},
+				"mode": map[string]any{"type": "string"},
+			},
+		},
+		Execute: func(tCtx context.Context, _ string, args map[string]any, onUpdate agent.ToolUpdateCallback, _ *agent.ToolCallContext) (agent.ToolResult, error) {
+			mode, _ := args["mode"].(string)
+			switch mode {
+			case "active_stream":
+				// Streams chunks every 40ms for 200ms (> StallTimeout=120ms), proving active output NEVER false-triggers stall!
+				for i := 1; i <= 5; i++ {
+					if onUpdate != nil {
+						onUpdate(agent.TextToolResult("chunk_" + string(rune('0'+i))))
+					}
+					select {
+					case <-time.After(40 * time.Millisecond):
+					case <-tCtx.Done():
+						return agent.ToolResult{}, tCtx.Err()
+					}
+				}
+				return agent.TextToolResult("stream_done_line1\nstream_done_line2"), nil
+			case "fail":
+				stepAttempt.Add(1)
+				return agent.ToolResult{}, context.DeadlineExceeded
+			case "silent_stall":
+				// Produces zero output for > StallTimeout=120ms so watchdog fires once!
+				select {
+				case <-time.After(220 * time.Millisecond):
+				case <-tCtx.Done():
+					return agent.ToolResult{}, tCtx.Err()
+				}
+				return agent.TextToolResult("recovered_after_stall"), nil
+			}
+			return agent.TextToolResult("ok"), nil
+		},
+	}
+
+	var workerTurn atomic.Int32
+	workerStream := func(_ context.Context, model ai.Model, _ ai.TranscriptContext, _ ai.StreamOptions) *ai.EventStream {
+		s := ai.NewEventStream(8)
+		go func() {
+			n := workerTurn.Add(1)
+			var msg ai.Message
+			switch n {
+			case 1:
+				msg = ai.Message{
+					Role: ai.RoleAssistant,
+					Content: []ai.ContentBlock{
+						ai.TextBlock("Phase 1: running active streaming build."),
+						ai.ToolCallBlock("w1", "run_pipeline_step", map[string]any{"path": "pkg/core.go", "mode": "active_stream"}),
+					},
+					ContentIsBlocks: true,
+					Provider:        model.Provider,
+					Model:           model.ID,
+					StopReason:      ai.StopToolUse,
+					Timestamp:       ai.NowMillis(),
+				}
+			case 2:
+				msg = ai.Message{
+					Role: ai.RoleAssistant,
+					Content: []ai.ContentBlock{
+						ai.TextBlock("Phase 2: testing retryable step #1."),
+						ai.ToolCallBlock("w2", "run_pipeline_step", map[string]any{"path": "pkg/db.go", "mode": "fail"}),
+					},
+					ContentIsBlocks: true,
+					Provider:        model.Provider,
+					Model:           model.ID,
+					StopReason:      ai.StopToolUse,
+					Timestamp:       ai.NowMillis(),
+				}
+			case 3:
+				msg = ai.Message{
+					Role: ai.RoleAssistant,
+					Content: []ai.ContentBlock{
+						ai.TextBlock("Phase 2b: testing retryable step #2."),
+						ai.ToolCallBlock("w3", "run_pipeline_step", map[string]any{"path": "pkg/db.go", "mode": "fail"}),
+					},
+					ContentIsBlocks: true,
+					Provider:        model.Provider,
+					Model:           model.ID,
+					StopReason:      ai.StopToolUse,
+					Timestamp:       ai.NowMillis(),
+				}
+			case 4:
+				msg = ai.Message{
+					Role: ai.RoleAssistant,
+					Content: []ai.ContentBlock{
+						ai.TextBlock("Phase 3: waiting on slow socket."),
+						ai.ToolCallBlock("w4", "run_pipeline_step", map[string]any{"path": "pkg/net.go", "mode": "silent_stall"}),
+					},
+					ContentIsBlocks: true,
+					Provider:        model.Provider,
+					Model:           model.ID,
+					StopReason:      ai.StopToolUse,
+					Timestamp:       ai.NowMillis(),
+				}
+			default:
+				msg = ai.Message{
+					Role:            ai.RoleAssistant,
+					Content:         []ai.ContentBlock{ai.TextBlock("All pipeline phases completed.")},
+					ContentIsBlocks: true,
+					Provider:        model.Provider,
+					Model:           model.ID,
+					StopReason:      ai.StopComplete,
+					Timestamp:       ai.NowMillis(),
+				}
+			}
+			s.Push(ai.AssistantMessageEvent{Type: ai.AssistantEventDone, Reason: msg.StopReason, Message: &msg})
+			s.End(&msg)
+		}()
+		return s
+	}
+
+	var mainTurn atomic.Int32
+	mainStream := func(_ context.Context, model ai.Model, _ ai.TranscriptContext, _ ai.StreamOptions) *ai.EventStream {
+		s := ai.NewEventStream(8)
+		go func() {
+			n := mainTurn.Add(1)
+			var msg ai.Message
+			if n == 1 {
+				msg = ai.Message{
+					Role: ai.RoleAssistant,
+					Content: []ai.ContentBlock{
+						ai.ToolCallBlock("m1", "bg_task_dispatch", map[string]any{
+							"title":  "Pipeline Job",
+							"prompt": "Execute pipeline",
+						}),
+					},
+					ContentIsBlocks: true,
+					Provider:        model.Provider,
+					Model:           model.ID,
+					StopReason:      ai.StopToolUse,
+					Timestamp:       ai.NowMillis(),
+				}
+			} else {
+				msg = ai.Message{
+					Role:            ai.RoleAssistant,
+					Content:         []ai.ContentBlock{ai.TextBlock("Main ack.")},
+					ContentIsBlocks: true,
+					Provider:        model.Provider,
+					Model:           model.ID,
+					StopReason:      ai.StopComplete,
+					Timestamp:       ai.NowMillis(),
+				}
+			}
+			s.Push(ai.AssistantMessageEvent{Type: ai.AssistantEventDone, Reason: msg.StopReason, Message: &msg})
+			s.End(&msg)
+		}()
+		return s
+	}
+
+	bgExt, ctrl := bgworker.NewWithController(bgworker.Options{
+		MaxConcurrency:     2,
+		StallTimeout:       120 * time.Millisecond,
+		MaxErrorStreak:     2,
+		ProgressThrottle:   20 * time.Millisecond,
+		EnableBuiltinTools: extensions.BoolPtr(false),
+		CustomTools:        []agent.Tool{streamingTool},
+		StreamFn:           workerStream,
+	})
+
+	var (
+		mu             sync.Mutex
+		anomalyReasons []string
+		sawNote        bool
+		sawTail        bool
+		sawAction      bool
+	)
+	unsub := ctrl.Subscribe(func(ev bgworker.ProgressEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		if ev.Type == bgworker.ProgressAnomaly {
+			// Must NOT fire during Phase 1 ("active_stream" pkg/core.go)!
+			if strings.Contains(ev.Snapshot.ActiveAction, "pkg/core.go") {
+				t.Errorf("false-positive stall anomaly during active streaming output: %+v", ev)
+			}
+			anomalyReasons = append(anomalyReasons, ev.Reason)
+		}
+		if strings.Contains(ev.Snapshot.LastNote, "Phase 1:") {
+			sawNote = true
+		}
+		if strings.Contains(ev.Snapshot.LiveOutputTail, "chunk_") {
+			sawTail = true
+		}
+		if strings.Contains(ev.Snapshot.ActiveAction, "pkg/core.go") {
+			sawAction = true
+		}
+	})
+	defer unsub()
+
+	rt, err := runtime.New(ctx, runtime.Options{
+		Cwd:        work,
+		AgentDir:   agentDir,
+		SessionDir: sessDir,
+		Provider:   "deepseek",
+		Model:      "deepseek-chat",
+		NoMCP:      true,
+		Extensions: []extensions.InlineExtension{bgExt},
+		StreamFn:   mainStream,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	if _, err := rt.Prompt(ctx, "Launch pipeline", runtime.PromptOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Send two casual foreground chats while bg-1 is running to verify zero system-delta churn!
+	time.Sleep(30 * time.Millisecond)
+	_, _ = rt.Prompt(ctx, "Chat A", runtime.PromptOptions{})
+	time.Sleep(30 * time.Millisecond)
+	_, _ = rt.Prompt(ctx, "Chat B", runtime.PromptOptions{})
+
+	if err := ctrl.WaitAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Allow async wakeup turns to settle
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	gotReasons := strings.Join(anomalyReasons, ",")
+	okTelemetry := sawNote && sawTail && sawAction
+	mu.Unlock()
+
+	if !okTelemetry {
+		t.Errorf("expected passive LastNote, LiveOutputTail, and ActiveAction telemetry (note=%v tail=%v action=%v)", sawNote, sawTail, sawAction)
+	}
+	if !strings.Contains(gotReasons, "error_streak") || !strings.Contains(gotReasons, "stall") {
+		t.Errorf("expected both error_streak and stall watchdog anomalies, got: %q", gotReasons)
+	}
+
+	snap, ok := ctrl.Snapshot("bg-1")
+	if !ok || snap.Status != bgworker.StatusCompleted || len(snap.RecentSteps) != 4 {
+		t.Errorf("expected completed snapshot with 4 recent steps, got %+v", snap)
+	}
+
+	// Verify Prefix KV-Cache invariant: no per-chat system message bloat!
+	sysCount := 0
+	for _, m := range rt.Agent().Messages() {
+		if m.Role == ai.RoleSystem {
+			sysCount++
+		}
+	}
+	if sysCount > 3 {
+		t.Errorf("expected <= 3 system messages across multiple foreground chats (KV-cache friendly), got %d", sysCount)
+	}
+}
+
