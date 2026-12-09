@@ -162,14 +162,20 @@ type Options struct {
 	// NoMCP disables MCP server connections inside background workers (default: true for fast startup
 	// unless ExtraMCPEntries is provided or NoMCP is explicitly set to false).
 	NoMCP           *bool
-	ExtraMCPEntries []mcp.ServerEntry
-	CustomTools     []agent.Tool
+	ExtraMCPEntries  []mcp.ServerEntry
+	CustomTools      []agent.Tool
+	// WorkerExtensions optionally mounts non-recursive extensions (e.g. `fff.New(...)`) inside background workers.
+	WorkerExtensions []extensions.InlineExtension
 	// StreamFn optionally overrides the LLM stream function for deterministic testing.
 	StreamFn ai.StreamFn
 	// AutoWakeup controls whether completed tasks (and watchdog anomalies) automatically
 	// trigger/followUp the main session via pi.SendMessage(..., { TriggerTurn: true, DeliverAs: FollowUp }).
 	// Defaults to true when nil.
 	AutoWakeup *bool
+	// InjectSystemPromptDigest optionally injects a `<background_tasks>` custom section via OnBeforeAgentStart.
+	// Defaults to false so `messages[0]` stays 100% byte-immutable across the entire session lifetime
+	// (preserving 100% Prefix KV Cache even on providers with SupportsMidConvoSystemMessages=false).
+	InjectSystemPromptDigest bool
 }
 
 type activeStepMeta struct {
@@ -692,7 +698,7 @@ func (c *Controller) registerHooks(pi extensions.API) {
 	// stays byte-for-byte identical across user turns -> zero extra system delta entries and 100%
 	// Prefix KV Cache hit! Fine-grained live telemetry is fetched on-demand via `bg_task_status`.
 	pi.OnBeforeAgentStart(func(_ extensions.Context, ev extensions.BeforeAgentStartEvent) (*extensions.BeforeAgentStartResult, error) {
-		if ev.SystemPromptOptions == nil {
+		if !c.opts.InjectSystemPromptDigest || ev.SystemPromptOptions == nil {
 			return nil, nil
 		}
 		snaps := c.Snapshots()
@@ -945,7 +951,8 @@ func (c *Controller) runWorker(ctx context.Context, rec *taskRecord, spec worker
 		NoMCP:               noMCP,
 		ExtraMCPEntries:     slices.Clone(c.opts.ExtraMCPEntries),
 		CustomTools:         slices.Clone(c.opts.CustomTools),
-		NoExtensions:        true, // Prevent recursive bgworker nesting inside workers by default
+		NoExtensions:        len(c.opts.WorkerExtensions) == 0, // Prevent recursive bgworker nesting unless explicit WorkerExtensions are mounted
+		Extensions:          slices.Clone(c.opts.WorkerExtensions),
 		StreamFn:            c.opts.StreamFn,
 		Registry:            spec.registry,
 		Env:                 c.opts.Env,
@@ -1314,6 +1321,9 @@ func (c *Controller) finalizeTask(rec *taskRecord, status TaskStatus, summary, e
 
 	if c.pi != nil && !c.shutting.Load() {
 		c.pi.AppendEntry(LedgerEntryType, snap)
+		if c.pi.Events() != nil {
+			c.pi.Events().Emit("bgworker:completed", snap)
+		}
 	}
 	c.emitProgress(ProgressEvent{
 		Type:     ProgressCompleted,

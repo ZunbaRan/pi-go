@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,20 +29,18 @@ const (
 	GitDirtyScoreBoost       = 35
 )
 
-// ignoredSubpaths mirrors crates/fff-core/src/ignore.rs IGNORED_DIRS.
 var ignoredDirNames = map[string]bool{
-	".git":          true,
-	"node_modules":  true,
-	"__pycache__":   true,
-	"venv":          true,
-	".venv":         true,
-	".npm":          true,
-	".pub-cache":    true,
-	".next":         true,
-	".nuxt":         true,
-	".svelte-kit":   true,
-	".turbo":        true,
-	"dist":          false, // only ignored if in .gitignore
+	".git":         true,
+	"node_modules": true,
+	"__pycache__":  true,
+	"venv":         true,
+	".venv":        true,
+	".npm":         true,
+	".pub-cache":   true,
+	".next":        true,
+	".nuxt":        true,
+	".svelte-kit":  true,
+	".turbo":       true,
 }
 
 var ignoredPathSubstrings = []string{
@@ -95,9 +95,11 @@ func FileAnnotation(gitStatus string, frecency int) string {
 }
 
 // FrecencyStore tracks file access frequency and recency across tool calls and sessions
-// using a lightweight pure-Go JSON file (zero CGO / zero LMDB lock contention).
+// using serialized atomic temp+rename JSON writes (zero lost updates / zero torn reads).
 type FrecencyStore struct {
 	mu      sync.RWMutex
+	ioMu    sync.Mutex
+	tmpSeq  atomic.Uint64
 	path    string
 	records map[string]frecencyRecord
 }
@@ -121,12 +123,12 @@ func NewFrecencyStore(jsonPath string) *FrecencyStore {
 	return s
 }
 
-// Touch increments the frecency counter for absPath (writes receive a higher weight than reads).
+// Touch increments the frecency counter for absPath and atomically persists if configured.
 func (s *FrecencyStore) Touch(absPath string, isWrite bool) {
 	if s == nil || absPath == "" {
 		return
 	}
-	clean := filepath.Clean(absPath)
+	clean := canonicalNearestAncestor(absPath)
 	delta := 4
 	if isWrite {
 		delta = 10
@@ -139,19 +141,30 @@ func (s *FrecencyStore) Touch(absPath string, isWrite bool) {
 	rec.LastAccessMs = now
 	s.records[clean] = rec
 	persistPath := s.path
-	var snapshot []byte
-	if persistPath != "" {
-		// Prune if > 2000 entries
-		if len(s.records) > 2000 {
-			s.pruneLocked()
-		}
-		snapshot, _ = json.Marshal(s.records)
+	if persistPath != "" && len(s.records) > 2000 {
+		s.pruneLocked()
 	}
 	s.mu.Unlock()
 
-	if persistPath != "" && len(snapshot) > 0 {
-		_ = os.MkdirAll(filepath.Dir(persistPath), 0o700)
-		_ = os.WriteFile(persistPath, snapshot, 0o600)
+	if persistPath != "" {
+		s.ioMu.Lock()
+		defer s.ioMu.Unlock()
+
+		s.mu.RLock()
+		snapshot, err := json.Marshal(s.records)
+		s.mu.RUnlock()
+		if err != nil || len(snapshot) == 0 {
+			return
+		}
+		dir := filepath.Dir(persistPath)
+		_ = os.MkdirAll(dir, 0o700)
+		tmp := fmt.Sprintf("%s.tmp.%d.%d", persistPath, os.Getpid(), s.tmpSeq.Add(1))
+		if wErr := os.WriteFile(tmp, snapshot, 0o600); wErr == nil {
+			if rErr := os.Rename(tmp, persistPath); rErr != nil {
+				_ = os.Remove(tmp)
+				_ = os.WriteFile(persistPath, snapshot, 0o600)
+			}
+		}
 	}
 }
 
@@ -175,7 +188,7 @@ func (s *FrecencyStore) Score(absPath string) int {
 	if s == nil || absPath == "" {
 		return 0
 	}
-	clean := filepath.Clean(absPath)
+	clean := canonicalNearestAncestor(absPath)
 	s.mu.RLock()
 	rec, ok := s.records[clean]
 	s.mu.RUnlock()
@@ -198,6 +211,7 @@ func (s *FrecencyStore) Score(absPath string) int {
 // Finder indexes a single workspace root directory for instant fuzzy find and ranked grep.
 type Finder struct {
 	root           string
+	realRoot       string
 	followSymlinks bool
 	maxFiles       int
 	frecency       *FrecencyStore
@@ -205,6 +219,7 @@ type Finder struct {
 	mu           sync.RWMutex
 	files        []IndexedFile
 	byRel        map[string]int
+	ignoreRules  []gitignoreRule
 	gitRepoFound bool
 	gitWorkdir   string
 	scannedAt    time.Time
@@ -231,6 +246,7 @@ func NewFinder(ctx context.Context, cfg FinderConfig) (*Finder, error) {
 	}
 	f := &Finder{
 		root:           root,
+		realRoot:       canonicalPathOrClean(root),
 		followSymlinks: cfg.FollowSymlinks,
 		maxFiles:       maxF,
 		frecency:       cfg.Frecency,
@@ -245,7 +261,7 @@ func NewFinder(ctx context.Context, cfg FinderConfig) (*Finder, error) {
 // Root returns the absolute root path of this Finder.
 func (f *Finder) Root() string { return f.root }
 
-// MarkStale marks the index for a fast refresh prior to the next search query (e.g. after `bash` runs).
+// MarkStale marks the index for a fast refresh prior to the next search query.
 func (f *Finder) MarkStale() {
 	f.mu.Lock()
 	f.needsRefresh = true
@@ -274,18 +290,16 @@ func (f *Finder) Health() HealthSnapshot {
 	}
 }
 
-// NotifyFileTouched updates frecency and inserts/updates a single touched file immediately without a full rescan.
+// NotifyFileTouched updates frecency and inserts/updates a single touched file immediately
+// while strictly honoring .gitignore, ignored directories, and MaxFiles (preventing secret leaks!).
 func (f *Finder) NotifyFileTouched(absOrRel string, isWrite bool) {
 	abs := absOrRel
 	if !filepath.IsAbs(abs) {
 		abs = filepath.Join(f.root, abs)
 	}
 	abs = filepath.Clean(abs)
-	if f.frecency != nil {
-		f.frecency.Touch(abs, isWrite)
-	}
-
-	rel, err := filepath.Rel(f.root, abs)
+	canonAbs := canonicalNearestAncestor(abs)
+	rel, err := filepath.Rel(f.realRoot, canonAbs)
 	if err != nil {
 		return
 	}
@@ -294,20 +308,35 @@ func (f *Finder) NotifyFileTouched(absOrRel string, isWrite bool) {
 		return
 	}
 
-	st, statErr := os.Stat(abs)
+	// Check ignore rules BEFORE recording frecency or indexing!
+	if isExcludedByDirRules(posixRel) {
+		return
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	// Collect applicable root + nested .gitignore rules for posixRel
+	rules := f.rulesForRelPathLocked(posixRel)
+	if isGitignored(posixRel, false, rules) {
+		return
+	}
+
+	if f.frecency != nil {
+		f.frecency.Touch(canonAbs, isWrite)
+	}
+
+	st, statErr := os.Stat(abs)
 	if statErr != nil || st.IsDir() {
-		if idx, exists := f.byRel[posixRel]; exists {
+		if _, exists := f.byRel[posixRel]; exists {
 			f.needsRefresh = true
-			_ = idx
 		}
 		return
 	}
 
 	frec := 0
 	if f.frecency != nil {
-		frec = f.frecency.Score(abs)
+		frec = f.frecency.Score(canonAbs)
 	}
 	if idx, exists := f.byRel[posixRel]; exists {
 		f.files[idx].Size = st.Size()
@@ -316,7 +345,7 @@ func (f *Finder) NotifyFileTouched(absOrRel string, isWrite bool) {
 		if isWrite && f.gitRepoFound && f.files[idx].GitStatus == "" {
 			f.files[idx].GitStatus = "modified"
 		}
-	} else {
+	} else if len(f.files) < f.maxFiles {
 		gitSt := ""
 		if isWrite && f.gitRepoFound {
 			gitSt = "untracked"
@@ -333,17 +362,44 @@ func (f *Finder) NotifyFileTouched(absOrRel string, isWrite bool) {
 	}
 }
 
+func isExcludedByDirRules(posixRel string) bool {
+	if isIgnoredSubpath(posixRel) {
+		return true
+	}
+	parts := strings.Split(posixRel, "/")
+	for i := 0; i < len(parts)-1; i++ {
+		if ignoredDirNames[parts[i]] {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *Finder) rulesForRelPathLocked(posixRel string) []gitignoreRule {
+	rules := append([]gitignoreRule(nil), f.ignoreRules...)
+	parts := strings.Split(posixRel, "/")
+	curRel := ""
+	for i := 0; i < len(parts)-1; i++ {
+		if curRel == "" {
+			curRel = parts[i]
+		} else {
+			curRel = curRel + "/" + parts[i]
+		}
+		nested := filepath.Join(f.root, filepath.FromSlash(curRel), ".gitignore")
+		rules = append(rules, parseGitignoreFile(nested, curRel)...)
+	}
+	return rules
+}
+
 // Rescan walks f.root, honoring .gitignore and IGNORED_DIRS, and overlays live git status + frecency.
 func (f *Finder) Rescan(ctx context.Context) error {
 	gitStatusMap, gitFound, gitWorkdir := queryGitStatus(ctx, f.root)
-	ignoreMatchers := loadRootGitignore(f.root)
+	rootRules := loadRootGitignore(f.root)
 
 	var files []IndexedFile
 	byRel := make(map[string]int, 256)
 	visitedRealDirs := make(map[string]bool)
-	if realRoot, err := filepath.EvalSymlinks(f.root); err == nil {
-		visitedRealDirs[realRoot] = true
-	}
+	visitedRealDirs[f.realRoot] = true
 
 	var walkDir func(osDir, relDir string, matchers []gitignoreRule) error
 	walkDir = func(osDir, relDir string, matchers []gitignoreRule) error {
@@ -358,7 +414,6 @@ func (f *Finder) Rescan(ctx context.Context) error {
 			return nil
 		}
 
-		// Check for nested .gitignore
 		if relDir != "" {
 			nestedIgnore := filepath.Join(osDir, ".gitignore")
 			if rules := parseGitignoreFile(nestedIgnore, relDir); len(rules) > 0 {
@@ -396,14 +451,18 @@ func (f *Finder) Rescan(ctx context.Context) error {
 				if isDir {
 					realTarget, evalErr := filepath.EvalSymlinks(childOS)
 					if evalErr != nil || visitedRealDirs[realTarget] {
-						continue // Break symlink cycle!
+						continue
 					}
 					visitedRealDirs[realTarget] = true
 				}
 			}
 
 			if isDir {
-				if ignoredDirNames[name] || isIgnoredSubpath(childRel) || isGitignored(childRel, true, matchers) {
+				if ignoredDirNames[name] || isIgnoredSubpath(childRel) {
+					continue
+				}
+				// Prune ignored directory ONLY when no `!negation` rule could rescue a descendant inside it!
+				if isGitignored(childRel, true, matchers) && !hasPotentialNegationUnder(childRel, matchers) {
 					continue
 				}
 				if err := walkDir(childOS, childRel, matchers); err != nil {
@@ -446,13 +505,14 @@ func (f *Finder) Rescan(ctx context.Context) error {
 		return nil
 	}
 
-	if err := walkDir(f.root, "", ignoreMatchers); err != nil && !errors.Is(err, fs.SkipAll) {
+	if err := walkDir(f.root, "", rootRules); err != nil && !errors.Is(err, fs.SkipAll) {
 		return err
 	}
 
 	f.mu.Lock()
 	f.files = files
 	f.byRel = byRel
+	f.ignoreRules = rootRules
 	f.gitRepoFound = gitFound
 	f.gitWorkdir = gitWorkdir
 	f.scannedAt = time.Now()
@@ -476,7 +536,7 @@ func (f *Finder) snapshotFiles(ctx context.Context) []IndexedFile {
 }
 
 // ---------------------------------------------------------------------------
-// FileSearch (Fuzzy + Glob + Frecency + Git-Aware Ranking)
+// FileSearch
 // ---------------------------------------------------------------------------
 
 // ScoredFile pairs an IndexedFile with its computed FuzzyScore.
@@ -485,8 +545,9 @@ type ScoredFile struct {
 	Score FuzzyScore
 }
 
-// FileSearchResult holds paginated fuzzy file search results.
+// FileSearchResult holds fuzzy file search results.
 type FileSearchResult struct {
+	AllItems     []ScoredFile
 	Items        []ScoredFile
 	TotalMatched int
 	TotalFiles   int
@@ -567,10 +628,11 @@ func (f *Finder) FileSearch(ctx context.Context, pq ParsedQuery, pageIndex, page
 	totalMatched := len(matched)
 	start := pageIndex * pageSize
 	if start >= totalMatched {
-		return FileSearchResult{TotalMatched: totalMatched, TotalFiles: totalFiles}
+		return FileSearchResult{AllItems: matched, TotalMatched: totalMatched, TotalFiles: totalFiles}
 	}
 	end := min(totalMatched, start+pageSize)
 	return FileSearchResult{
+		AllItems:     matched,
 		Items:        matched[start:end],
 		TotalMatched: totalMatched,
 		TotalFiles:   totalFiles,
@@ -578,10 +640,9 @@ func (f *Finder) FileSearch(ctx context.Context, pq ParsedQuery, pageIndex, page
 }
 
 // ---------------------------------------------------------------------------
-// Content Grep (Literal, Regex, Fuzzy Fallback, and Definition Classification)
+// Content Grep
 // ---------------------------------------------------------------------------
 
-// GrepMode selects plain literal, regex, or typo-tolerant fuzzy line matching.
 type GrepMode string
 
 const (
@@ -590,49 +651,48 @@ const (
 	GrepModeFuzzy GrepMode = "fuzzy"
 )
 
-// GrepMatch represents a single matched line with optional surrounding context.
 type GrepMatch struct {
-	RelPath          string
-	GitStatus        string
-	FrecencyScore    int
-	LineNumber       int
-	LineContent      string
-	ContextBefore    []string
-	ContextAfter     []string
-	MatchRanges      [][2]int
-	IsDefinition     bool
-	IsExactDecl      bool
-	IsImport         bool
-	FuzzyScore       int
+	RelPath       string
+	GitStatus     string
+	FrecencyScore int
+	LineNumber    int
+	LineContent   string
+	ContextBefore []string
+	ContextAfter  []string
+	MatchRanges   [][2]int
+	IsDefinition  bool
+	IsExactDecl   bool
+	IsImport      bool
+	FuzzyScore    int
 }
 
-// GrepOptions configures a single content search pass.
 type GrepOptions struct {
-	Pattern            string
-	Includes           []PathFilter
-	Excludes           []PathFilter
-	Mode               GrepMode
-	SmartCase          bool
-	DefinitionsOnly    bool
-	BeforeContext      int
-	AfterContext       int
-	MaxMatchesPerFile  int
-	Offset             int
-	PageSize           int
+	Pattern           string
+	Includes          []PathFilter
+	Excludes          []PathFilter
+	Mode              GrepMode
+	SmartCase         bool
+	IgnoreCase        bool
+	DefinitionsOnly   bool
+	BeforeContext     int
+	AfterContext      int
+	MaxMatchesPerFile int
+	Offset            int
+	PageSize          int
 }
 
-// GrepResult holds matched lines and pagination metadata.
 type GrepResult struct {
+	AllItems           []GrepMatch
 	Items              []GrepMatch
 	TotalMatched       int
 	TotalFiles         int
+	CappedFileCount    int
 	NextOffset         int
 	HasMore            bool
 	RegexFallbackError string
 }
 
-// Grep searches indexed files in priority order (git-dirty + frecency + code files first)
-// using a bounded parallel worker pool while preserving deterministic file & line ordering.
+// Grep searches indexed files in priority order using a bounded parallel worker pool.
 func (f *Finder) Grep(ctx context.Context, opts GrepOptions) (GrepResult, error) {
 	files := f.snapshotFiles(ctx)
 	totalFiles := len(files)
@@ -643,7 +703,6 @@ func (f *Finder) Grep(ctx context.Context, opts GrepOptions) (GrepResult, error)
 		opts.MaxMatchesPerFile = DefaultMaxMatchesPerFile
 	}
 
-	// 1. Filter candidate files and rank by (git dirty + frecency + non-test source priority)
 	var candidates []IndexedFile
 	for _, item := range files {
 		if item.Size == 0 || item.Size > DefaultMaxGrepFileBytes {
@@ -665,7 +724,7 @@ func (f *Finder) Grep(ctx context.Context, opts GrepOptions) (GrepResult, error)
 	})
 
 	caseSensitive := true
-	if opts.SmartCase && !hasUppercase(opts.Pattern) {
+	if opts.IgnoreCase || (opts.SmartCase && !hasUppercase(opts.Pattern)) {
 		caseSensitive = false
 	}
 
@@ -693,13 +752,13 @@ func (f *Finder) Grep(ctx context.Context, opts GrepOptions) (GrepResult, error)
 		needleLowerBytes = bytes.ToLower(needleBytes)
 	}
 
-	// 2. Scan candidate files in parallel workers preserving candidate rank order!
 	numWorkers := min(max(2, runtime.NumCPU()), 8)
 	if len(candidates) < numWorkers {
 		numWorkers = max(1, len(candidates))
 	}
 
 	perFileMatches := make([][]GrepMatch, len(candidates))
+	cappedFlags := make([]bool, len(candidates))
 	var idxMu sync.Mutex
 	nextIdx := 0
 
@@ -720,7 +779,7 @@ func (f *Finder) Grep(ctx context.Context, opts GrepOptions) (GrepResult, error)
 					return
 				}
 				cand := candidates[i]
-				matches := scanSingleFile(
+				matches, capped := scanSingleFile(
 					filepath.Join(f.root, filepath.FromSlash(cand.RelPath)),
 					cand,
 					opts,
@@ -732,6 +791,7 @@ func (f *Finder) Grep(ctx context.Context, opts GrepOptions) (GrepResult, error)
 				)
 				if len(matches) > 0 {
 					perFileMatches[i] = matches
+					cappedFlags[i] = capped
 				}
 			}
 		}()
@@ -741,11 +801,14 @@ func (f *Finder) Grep(ctx context.Context, opts GrepOptions) (GrepResult, error)
 		return GrepResult{}, errors.New("Operation aborted")
 	}
 
-	// Flatten matches preserving file rank order (and exact declaration priority when DefinitionsOnly is set)
 	var all []GrepMatch
-	for _, fm := range perFileMatches {
+	cappedFiles := 0
+	for i, fm := range perFileMatches {
 		if len(fm) > 0 {
 			all = append(all, fm...)
+			if cappedFlags[i] {
+				cappedFiles++
+			}
 		}
 	}
 
@@ -756,17 +819,21 @@ func (f *Finder) Grep(ctx context.Context, opts GrepOptions) (GrepResult, error)
 	totalMatched := len(all)
 	if opts.Offset >= totalMatched {
 		return GrepResult{
+			AllItems:           all,
 			TotalMatched:       totalMatched,
 			TotalFiles:         totalFiles,
+			CappedFileCount:    cappedFiles,
 			RegexFallbackError: regexFallbackErr,
 		}, nil
 	}
 	end := min(totalMatched, opts.Offset+opts.PageSize)
 	hasMore := end < totalMatched
 	return GrepResult{
+		AllItems:           all,
 		Items:              all[opts.Offset:end],
 		TotalMatched:       totalMatched,
 		TotalFiles:         totalFiles,
+		CappedFileCount:    cappedFiles,
 		NextOffset:         end,
 		HasMore:            hasMore,
 		RegexFallbackError: regexFallbackErr,
@@ -778,12 +845,27 @@ func fileGrepPriority(f IndexedFile) int {
 	if f.GitStatus != "" {
 		p += GitDirtyScoreBoost
 	}
-	// Slightly deprioritize lockfiles / vendor / generated files when unscoped
 	low := strings.ToLower(f.RelPath)
 	if strings.HasSuffix(low, ".lock") || strings.HasSuffix(low, "go.sum") || strings.HasSuffix(low, ".min.js") || strings.HasSuffix(low, ".map") {
 		p -= 30
 	}
 	return p
+}
+
+func isGoDeclBlockOpener(line string) bool {
+	s := stripLeadingCommentsAndWS(line)
+	for _, kw := range []string{"type", "const", "var"} {
+		if strings.HasPrefix(s, kw) && len(s) > len(kw) && (s[len(kw)] == ' ' || s[len(kw)] == '\t' || s[len(kw)] == '(') {
+			rest := strings.TrimSpace(s[len(kw):])
+			if idx := strings.Index(rest, "//"); idx >= 0 {
+				rest = strings.TrimSpace(rest[:idx])
+			}
+			if rest == "(" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func scanSingleFile(
@@ -794,28 +876,27 @@ func scanSingleFile(
 	caseSensitive bool,
 	re *regexp.Regexp,
 	needleBytes, needleLowerBytes []byte,
-) []GrepMatch {
+) ([]GrepMatch, bool) {
 	raw, err := readRegularFileBounded(absPath, DefaultMaxGrepFileBytes)
-	if err != nil || len(raw) == 0 {
-		return nil
+	// Skip empty files AND files that grew past DefaultMaxGrepFileBytes on disk (BUG-18: never split UTF-8!)
+	if err != nil || len(raw) == 0 || int64(len(raw)) > DefaultMaxGrepFileBytes {
+		return nil, false
 	}
-	// Skip binary files (NUL byte in initial 512 bytes)
 	probe := raw
 	if len(probe) > 512 {
 		probe = probe[:512]
 	}
 	if bytes.IndexByte(probe, 0) >= 0 {
-		return nil
+		return nil, false
 	}
 
-	// Fast whole-file prefilter for plain mode!
 	if mode == GrepModePlain && len(needleBytes) > 0 {
 		if caseSensitive {
 			if !bytes.Contains(raw, needleBytes) {
-				return nil
+				return nil, false
 			}
 		} else if !containsFoldASCIIOrUTF8(raw, needleLowerBytes, opts.Pattern) {
-			return nil
+			return nil, false
 		}
 	}
 
@@ -825,11 +906,27 @@ func scanSingleFile(
 		rawLines[i] = strings.TrimRight(rawLines[i], "\r")
 	}
 
+	isGoFile := strings.HasSuffix(strings.ToLower(meta.RelPath), ".go")
+	inGoDeclBlock := false
+	capped := false
 	var out []GrepMatch
+
 	for lineIdx, line := range rawLines {
+		trimmed := strings.TrimSpace(line)
+		wasInBlock := inGoDeclBlock
+		if isGoFile {
+			if !inGoDeclBlock && isGoDeclBlockOpener(line) {
+				inGoDeclBlock = true
+			} else if inGoDeclBlock && strings.HasPrefix(trimmed, ")") {
+				inGoDeclBlock = false
+				wasInBlock = false
+			}
+		}
+
 		if len(line) == 0 {
 			continue
 		}
+
 		var (
 			matched    bool
 			ranges     [][2]int
@@ -838,7 +935,8 @@ func scanSingleFile(
 
 		switch mode {
 		case GrepModePlain:
-			ranges, matched = matchLinePlain(line, opts.Pattern, caseSensitive)
+			ranges = findAllFoldRanges(line, opts.Pattern, caseSensitive, 8)
+			matched = len(ranges) > 0
 		case GrepModeRegex:
 			if locs := re.FindAllStringIndex(line, 8); len(locs) > 0 {
 				matched = true
@@ -859,18 +957,31 @@ func scanSingleFile(
 		}
 
 		isDef := IsDefinitionLine(line)
+		isBlockDef := false
+		if !isDef && wasInBlock && IsGoBlockEntryDefinition(line) {
+			isDef = true
+			isBlockDef = true
+		}
 		if opts.DefinitionsOnly && !isDef {
 			continue
 		}
 
 		exactDecl := false
+		matchesDecl := false
 		if isDef {
 			for _, r := range ranges {
-				if DeclaresSymbolAt(line, r[0], r[1]) {
+				if MatchesDeclaredSymbolWithBlock(line, r[0], r[1], isBlockDef) {
+					matchesDecl = true
+				}
+				if DeclaresSymbolAtWithBlock(line, r[0], r[1], isBlockDef) {
 					exactDecl = true
+					matchesDecl = true
 					break
 				}
 			}
+		}
+		if opts.DefinitionsOnly && IsIdentifierQuery(opts.Pattern) && !matchesDecl {
+			continue
 		}
 
 		var before, after []string
@@ -898,42 +1009,21 @@ func scanSingleFile(
 			FuzzyScore:    fuzzyScore,
 		})
 		if len(out) >= opts.MaxMatchesPerFile {
+			capped = lineIdx < len(rawLines)-1
 			break
 		}
 	}
-	return out
-}
-
-func matchLinePlain(line, needle string, caseSensitive bool) ([][2]int, bool) {
-	if needle == "" {
-		return nil, false
-	}
-	hay := line
-	pat := needle
-	if !caseSensitive {
-		hay = strings.ToLower(line)
-		pat = strings.ToLower(needle)
-	}
-	idx := strings.Index(hay, pat)
-	if idx < 0 {
-		return nil, false
-	}
-	// Preserve byte slices accurately when lengths match (always true for ASCII identifiers)
-	end := min(len(line), idx+len(pat))
-	return [][2]int{{idx, end}}, true
+	return out, capped
 }
 
 func containsFoldASCIIOrUTF8(raw, lowerNeedle []byte, needle string) bool {
-	// Fast ASCII-only check
-	isASCII := true
-	for i := 0; i < len(needle); i++ {
-		if needle[i] >= 0x80 {
-			isASCII = false
-			break
+	if !isPureASCII(needle) || !isPureASCIIBytes(raw) {
+		// Safe full UTF-8 casefold check (handles 'İ' -> 'i', 'ẞ' -> 'ß', etc.)
+		s := string(raw)
+		if strings.Contains(strings.ToLower(s), strings.ToLower(needle)) {
+			return true
 		}
-	}
-	if !isASCII {
-		return strings.Contains(strings.ToLower(string(raw)), strings.ToLower(needle))
+		return len(findAllFoldRanges(s, needle, false, 1)) > 0
 	}
 	if len(lowerNeedle) == 0 {
 		return true
@@ -967,8 +1057,15 @@ func containsFoldASCIIOrUTF8(raw, lowerNeedle []byte, needle string) bool {
 	return false
 }
 
-// orderExactDefinitionsFirst mirrors pi-fff `exactDefinitionsFirst`: files with an exact symbol
-// declaration lead the page, and exact declarations lead within each file.
+func isPureASCIIBytes(b []byte) bool {
+	for _, c := range b {
+		if c >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
 func orderExactDefinitionsFirst(items []GrepMatch) []GrepMatch {
 	type fileMeta struct {
 		order int
@@ -1013,7 +1110,7 @@ func readRegularFileBounded(path string, maxBytes int64) ([]byte, error) {
 }
 
 // ---------------------------------------------------------------------------
-// Auxiliary Out-of-Workspace Finder Pool (`../other`, `/abs/path`, `~/dir`)
+// Auxiliary Out-of-Workspace Finder Pool
 // ---------------------------------------------------------------------------
 
 const (
@@ -1027,26 +1124,24 @@ type auxEntry struct {
 	lastUsed time.Time
 }
 
-// AuxPool caches up to 3 recently used auxiliary Finders for out-of-workspace search paths.
 type AuxPool struct {
 	mu             sync.Mutex
 	followSymlinks bool
+	maxFiles       int
 	frecency       *FrecencyStore
 	entries        []*auxEntry
 }
 
-func newAuxPool(followSymlinks bool, frec *FrecencyStore) *AuxPool {
+func newAuxPool(followSymlinks bool, maxFiles int, frec *FrecencyStore) *AuxPool {
 	return &AuxPool{
 		followSymlinks: followSymlinks,
+		maxFiles:       maxFiles,
 		frecency:       frec,
 	}
 }
 
 func (p *AuxPool) acquire(ctx context.Context, root string) (*Finder, error) {
-	absRoot, err := filepath.Abs(root)
-	if err != nil {
-		return nil, err
-	}
+	absRoot := canonicalPathOrClean(root)
 	now := time.Now()
 
 	p.mu.Lock()
@@ -1072,6 +1167,7 @@ func (p *AuxPool) acquire(ctx context.Context, root string) (*Finder, error) {
 	created, err := NewFinder(ctx, FinderConfig{
 		Root:           absRoot,
 		FollowSymlinks: p.followSymlinks,
+		MaxFiles:       p.maxFiles,
 		Frecency:       p.frecency,
 	})
 	if err != nil {
@@ -1098,7 +1194,7 @@ func (p *AuxPool) acquire(ctx context.Context, root string) (*Finder, error) {
 }
 
 // ---------------------------------------------------------------------------
-// Git Status & .gitignore Helpers
+// Spec-Compliant Gitignore Engine & Git Status Parser
 // ---------------------------------------------------------------------------
 
 func isIgnoredSubpath(posixRel string) bool {
@@ -1111,9 +1207,10 @@ func isIgnoredSubpath(posixRel string) bool {
 }
 
 type gitignoreRule struct {
+	relDir  string // "" for root .gitignore, "sub" for sub/.gitignore
 	negated bool
 	dirOnly bool
-	filter  PathFilter
+	re      *regexp.Regexp
 }
 
 func loadRootGitignore(root string) []gitignoreRule {
@@ -1130,84 +1227,144 @@ func parseGitignoreFile(filePath, relDir string) []gitignoreRule {
 	}
 	var out []gitignoreRule
 	for _, rawLine := range strings.Split(string(b), "\n") {
-		line := strings.TrimSpace(strings.TrimRight(rawLine, "\r"))
-		if line == "" || strings.HasPrefix(line, "#") {
+		line := strings.TrimRight(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
 		neg := false
-		if strings.HasPrefix(line, "!") {
+		if strings.HasPrefix(trimmed, "!") {
 			neg = true
-			line = strings.TrimSpace(line[1:])
-			if line == "" {
+			trimmed = strings.TrimSpace(trimmed[1:])
+			if trimmed == "" {
 				continue
 			}
 		}
-		dirOnly := strings.HasSuffix(line, "/")
-		clean := strings.TrimSuffix(line, "/")
-		anchored := strings.HasPrefix(clean, "/")
+		dirOnly := strings.HasSuffix(trimmed, "/")
+		clean := strings.TrimSuffix(trimmed, "/")
+		if clean == "" {
+			continue
+		}
+		// According to gitignore(5): a pattern is anchored to relDir if it starts with `/`
+		// OR contains an internal `/` (after stripping any trailing `/`).
+		anchored := strings.HasPrefix(clean, "/") || strings.Contains(clean, "/")
 		clean = strings.TrimPrefix(clean, "/")
+		if clean == "" {
+			continue
+		}
 
-		var pat string
-		switch {
-		case anchored || strings.Contains(clean, "/"):
-			if relDir != "" {
-				pat = relDir + "/" + clean
-			} else {
-				pat = clean
-			}
-			if dirOnly {
-				pat += "/"
-			}
-		default:
-			if hasGlobMeta(clean) {
-				if relDir != "" {
-					pat = relDir + "/**/" + clean
-				} else {
-					pat = clean
-				}
-			} else {
-				// Bare name in gitignore matches file or dir anywhere beneath relDir
-				if dirOnly {
-					if relDir != "" {
-						pat = relDir + "/" + clean + "/"
-					} else {
-						pat = clean + "/"
-					}
-				} else {
-					pat = "**/" + clean
-					if relDir != "" {
-						pat = relDir + "/**/" + clean
-					}
-				}
-			}
+		re := compileGitignoreRegex(clean, anchored)
+		if re == nil {
+			continue
 		}
 		out = append(out, gitignoreRule{
+			relDir:  relDir,
 			negated: neg,
 			dirOnly: dirOnly,
-			filter:  compilePathFilter(pat),
+			re:      re,
 		})
 	}
 	return out
 }
 
+// compileGitignoreRegex compiles a single gitignore pattern (relative to its own .gitignore directory)
+// matching exact path segments and all descendants beneath a matched directory (`(?:/.*)?$`),
+// NEVER doing arbitrary substring matches across unrelated identifiers!
+func compileGitignoreRegex(pat string, anchored bool) *regexp.Regexp {
+	var body strings.Builder
+	i := 0
+	for i < len(pat) {
+		switch pat[i] {
+		case '*':
+			if i+1 < len(pat) && pat[i+1] == '*' {
+				if i+2 < len(pat) && pat[i+2] == '/' {
+					body.WriteString("(?:.*/)?")
+					i += 3
+					continue
+				}
+				body.WriteString(".*")
+				i += 2
+				continue
+			}
+			// In gitignore, `dir/*` matches entries INSIDE `dir/`, not `dir` itself!
+			if i > 0 && pat[i-1] == '/' && i == len(pat)-1 {
+				body.WriteString("[^/]+")
+			} else {
+				body.WriteString("[^/]*")
+			}
+		case '?':
+			body.WriteString("[^/]")
+		case '[':
+			if end := strings.IndexByte(pat[i+1:], ']'); end >= 0 {
+				inner := pat[i+1 : i+1+end]
+				if strings.HasPrefix(inner, "!") {
+					inner = "^" + inner[1:]
+				}
+				body.WriteByte('[')
+				body.WriteString(inner)
+				body.WriteByte(']')
+				i += end + 2
+				continue
+			}
+			body.WriteString(`\[`)
+		case '.', '+', '^', '$', '(', ')', '{', '}', '|', '\\', ']':
+			body.WriteByte('\\')
+			body.WriteByte(pat[i])
+		default:
+			body.WriteByte(pat[i])
+		}
+		i++
+	}
+
+	var expr string
+	if anchored {
+		expr = "^" + body.String() + "(?:/.*)?$"
+	} else {
+		expr = "(?:^|/)" + body.String() + "(?:/.*)?$"
+	}
+	re, _ := regexp.Compile(expr)
+	return re
+}
+
 func isGitignored(relPath string, isDir bool, rules []gitignoreRule) bool {
 	ignored := false
-	cand := relPath
-	if isDir && !strings.HasSuffix(cand, "/") {
-		cand += "/"
-	}
 	for _, r := range rules {
+		sub := relPath
+		if r.relDir != "" {
+			prefix := r.relDir + "/"
+			if !strings.HasPrefix(relPath, prefix) {
+				continue
+			}
+			sub = strings.TrimPrefix(relPath, prefix)
+		}
+		if sub == "" {
+			continue
+		}
 		if r.dirOnly && !isDir {
-			// Still ignore files inside an ignored directory
-			if !strings.Contains(relPath, "/") {
+			// A `dir/` rule still ignores files INSIDE `dir/...`, so only skip top-level bare file matches
+			// where the rule matched `sub` directly as a leaf without `/`!
+			// Wait: if rule is `bin/`, `r.re` is `^bin(?:/.*)?$`. On file `bin` (`isDir=false`, no `/`),
+			// `bin/` should NOT ignore a regular file named `bin`, ONLY `bin/...` or dir `bin`!
+			if !strings.Contains(sub, "/") {
 				continue
 			}
 		}
-		if r.filter.Match(cand) || (!isDir && r.filter.Match(relPath)) {
+		if r.re.MatchString(sub) {
 			ignored = !r.negated
 		}
 	}
 	return ignored
+}
+
+func hasPotentialNegationUnder(dirRel string, rules []gitignoreRule) bool {
+	for _, r := range rules {
+		if r.negated {
+			if r.relDir == "" || strings.HasPrefix(dirRel, r.relDir) || strings.HasPrefix(r.relDir, dirRel) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func queryGitStatus(ctx context.Context, root string) (map[string]string, bool, string) {
@@ -1219,14 +1376,8 @@ func queryGitStatus(ctx context.Context, root string) (map[string]string, bool, 
 	if err != nil {
 		return nil, false, ""
 	}
-	gitTop := filepath.Clean(strings.TrimSpace(string(topOut)))
-	if evalTop, evalErr := filepath.EvalSymlinks(gitTop); evalErr == nil {
-		gitTop = evalTop
-	}
-	realRoot := filepath.Clean(root)
-	if evalRoot, evalErr := filepath.EvalSymlinks(root); evalErr == nil {
-		realRoot = evalRoot
-	}
+	gitTop := canonicalPathOrClean(strings.TrimSpace(string(topOut)))
+	realRoot := canonicalPathOrClean(root)
 
 	stCmd := exec.CommandContext(gCtx, "git", "-C", gitTop, "status", "--porcelain=v1", "-z", "-uall")
 	out, err := stCmd.Output()
@@ -1243,8 +1394,7 @@ func queryGitStatus(ctx context.Context, root string) (map[string]string, bool, 
 		}
 		xy := string(e[:2])
 		p := string(e[3:])
-		// Rename/copy in `-z` format puts original path in next NUL token
-		if xy[0] == 'R' || xy[0] == 'C' {
+		if xy[0] == 'R' || xy[0] == 'C' || xy[1] == 'R' || xy[1] == 'C' {
 			i++
 		}
 		absFile := filepath.Join(gitTop, filepath.FromSlash(p))

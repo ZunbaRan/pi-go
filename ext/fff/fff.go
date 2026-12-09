@@ -19,13 +19,13 @@ import (
 const (
 	ExtensionName = "fff"
 
-	DefaultGrepLimit     = 20
-	DefaultFindLimit     = 30
-	GrepPageSizeMax      = 50
-	GrepContextMax       = 20
-	GrepMaxLineLength    = 500
-	FindWeakSampleSize   = 5
-	MaxStoredCursors     = 200
+	DefaultGrepLimit   = 20
+	DefaultFindLimit   = 30
+	GrepPageSizeMax    = 50
+	GrepContextMax     = 20
+	GrepMaxLineLength  = 500
+	FindWeakSampleSize = 5
+	MaxStoredCursors   = 200
 )
 
 // Mode controls whether FFF replaces built-in `find`/`grep` or registers `fffind`/`ffgrep` alongside them.
@@ -40,23 +40,14 @@ const (
 
 // Options configures the pure-Go FFF extension.
 type Options struct {
-	// Mode selects `ModeOverride` ("override", default — replaces `find` and `grep`)
-	// or `ModeAdditive` ("tools" — registers `fffind` and `ffgrep`).
-	Mode Mode
-	// FrecencyFile overrides the JSON persistence path for cross-session frecency
-	// (defaults to `<agentDir>/fff/frecency.json`; set DisablePersistence=true for memory-only).
+	Mode               Mode
 	FrecencyFile       string
 	DisablePersistence bool
-	// FollowSymlinks follows directory symlinks while breaking cycles (default: true when nil).
-	FollowSymlinks *bool
-	// EnableRootScan allows indexing `/` if launched from filesystem root (default: false).
-	EnableRootScan bool
-	// EnableHomeScan allows indexing `$HOME` if launched directly in `$HOME` (default: false for low memory).
-	EnableHomeScan bool
-	// AssistReadNotFound appends fuzzy path suggestions when `read` fails with file-not-found (default: true when nil).
+	FollowSymlinks     *bool
+	EnableRootScan     bool
+	EnableHomeScan     bool
 	AssistReadNotFound *bool
-	// MaxIndexedFiles caps total indexed files per workspace (default: 200,000).
-	MaxIndexedFiles int
+	MaxIndexedFiles    int
 }
 
 type grepStage string
@@ -69,27 +60,22 @@ const (
 	stageFuzzyMatches     grepStage = "fuzzy_matches"
 )
 
+// Snapshot-pinned cursor states eliminate cursor drift across concurrent file edits!
 type grepCursorState struct {
-	finder          *Finder
-	pattern         string
-	includes        []PathFilter
-	excludes        []PathFilter
-	mode            GrepMode
-	smartCase       bool
-	stage           grepStage
-	beforeContext   int
-	afterContext    int
-	pageSize        int
-	nextOffset      int
-	foundMatches    bool
+	allItems      []GrepMatch
+	totalFiles    int
+	cappedFiles   int
+	pageSize      int
+	nextOffset    int
+	headerNotice  string
 }
 
 type findCursorState struct {
-	finder        *Finder
-	parsed        ParsedQuery
+	allItems      []ScoredFile
+	totalFiles    int
 	pattern       string
 	pageSize      int
-	nextPageIndex int
+	nextOffset    int
 }
 
 // Engine coordinates workspace Finder lifecycle, frecency tracking, and cursor caches.
@@ -98,18 +84,19 @@ type Engine struct {
 	followSymlinks bool
 	assistRead     bool
 
-	mu          sync.Mutex
-	activeCwd   string
-	mainFinder  *Finder
-	frecency    *FrecencyStore
-	auxPool     *AuxPool
+	initMu     sync.Mutex // Singleflight guard so concurrent cold-start scans never overwrite fresh writes!
+	mu         sync.Mutex
+	activeCwd  string
+	mainFinder *Finder
+	frecency   *FrecencyStore
+	auxPool    *AuxPool
 
-	cursorMu      sync.Mutex
-	cursorSeq     atomic.Uint64
-	grepCursors   map[string]grepCursorState
-	grepOrder     []string
-	findCursors   map[string]findCursorState
-	findOrder     []string
+	cursorMu    sync.Mutex
+	cursorSeq   atomic.Uint64
+	grepCursors map[string]grepCursorState
+	grepOrder   []string
+	findCursors map[string]findCursorState
+	findOrder   []string
 }
 
 // New creates a standard `extensions.InlineExtension` that replaces `pi-go`'s built-in search
@@ -119,7 +106,7 @@ func New(opts Options) extensions.InlineExtension {
 	return ext
 }
 
-// NewWithEngine returns both the `extensions.InlineExtension` and its `*Engine` handle for programmatic inspection.
+// NewWithEngine returns both the `extensions.InlineExtension` and its `*Engine` handle.
 func NewWithEngine(opts Options) (extensions.InlineExtension, *Engine) {
 	if opts.Mode == "" {
 		opts.Mode = ModeOverride
@@ -192,18 +179,27 @@ func (e *Engine) initStoresLocked() {
 		e.frecency = NewFrecencyStore(frecPath)
 	}
 	if e.auxPool == nil {
-		e.auxPool = newAuxPool(e.followSymlinks, e.frecency)
+		e.auxPool = newAuxPool(e.followSymlinks, e.opts.MaxIndexedFiles, e.frecency)
 	}
+}
+
+func isFilesystemRoot(p string) bool {
+	return p == "/" || p == `\` || (len(p) == 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/'))
 }
 
 func (e *Engine) scanOptOutReason(cwd string) string {
 	clean := filepath.Clean(cwd)
-	if !e.opts.EnableRootScan && (clean == "/" || clean == `\` || (len(clean) == 3 && clean[1] == ':' && (clean[2] == '\\' || clean[2] == '/'))) {
-		return "(fff): cwd is filesystem root and EnableRootScan is false"
+	real := canonicalNearestAncestor(clean)
+	if !e.opts.EnableRootScan && (isFilesystemRoot(clean) || isFilesystemRoot(real)) {
+		return "(fff): target directory resolves to filesystem root and EnableRootScan is false"
 	}
 	if !e.opts.EnableHomeScan {
-		if home, err := os.UserHomeDir(); err == nil && home != "" && filepath.Clean(home) == clean {
-			return "(fff): cwd is $HOME and EnableHomeScan is false"
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			cleanHome := filepath.Clean(home)
+			realHome := canonicalPathOrClean(home)
+			if clean == cleanHome || real == realHome || real == cleanHome {
+				return "(fff): target directory resolves to $HOME and EnableHomeScan is false"
+			}
 		}
 	}
 	return ""
@@ -220,10 +216,23 @@ func (e *Engine) ensureFinder(ctx context.Context, cwd string) (*Finder, error) 
 	if reason := e.scanOptOutReason(absCwd); reason != "" {
 		return nil, errors.New(reason)
 	}
+	canonCwd := canonicalPathOrClean(absCwd)
+
+	e.mu.Lock()
+	if e.mainFinder != nil && e.activeCwd == canonCwd {
+		f := e.mainFinder
+		e.mu.Unlock()
+		return f, nil
+	}
+	e.mu.Unlock()
+
+	// Singleflight initialization prevents concurrent OnSessionStart & codemode Promise.all races!
+	e.initMu.Lock()
+	defer e.initMu.Unlock()
 
 	e.mu.Lock()
 	e.initStoresLocked()
-	if e.mainFinder != nil && e.activeCwd == absCwd {
+	if e.mainFinder != nil && e.activeCwd == canonCwd {
 		f := e.mainFinder
 		e.mu.Unlock()
 		return f, nil
@@ -244,13 +253,28 @@ func (e *Engine) ensureFinder(ctx context.Context, cwd string) (*Finder, error) 
 	}
 
 	e.mu.Lock()
-	e.activeCwd = absCwd
+	e.activeCwd = canonCwd
 	e.mainFinder = created
 	e.mu.Unlock()
 	return created, nil
 }
 
 func (e *Engine) resolveFinderForPath(ctx context.Context, cwd, pathParam string) (*Finder, string, error) {
+	// Check symlink-resolved safety guard on the raw pathParam immediately before any stat/walk!
+	if strings.TrimSpace(pathParam) != "" {
+		cand := strings.TrimSpace(pathParam)
+		if cand == "~" || strings.HasPrefix(cand, "~/") {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				cand = filepath.Join(home, cand[1:])
+			}
+		} else if !filepath.IsAbs(cand) {
+			cand = filepath.Join(cwd, cand)
+		}
+		if reason := e.scanOptOutReason(cand); reason != "" {
+			return nil, "", errors.New(reason)
+		}
+	}
+
 	if auxRoot, suffix, external := RouteExternalPath(pathParam, cwd); external {
 		if reason := e.scanOptOutReason(auxRoot); reason != "" {
 			return nil, "", errors.New(reason)
@@ -315,7 +339,7 @@ func (e *Engine) getFindCursor(id string) (findCursorState, bool) {
 }
 
 // ---------------------------------------------------------------------------
-// Extension Tools (`find`/`grep` or `fffind`/`ffgrep`), Commands & Hooks
+// Extension Tools, Commands & Hooks
 // ---------------------------------------------------------------------------
 
 func (e *Engine) toolNames() (findName, grepName string) {
@@ -323,6 +347,19 @@ func (e *Engine) toolNames() (findName, grepName string) {
 		return "fffind", "ffgrep"
 	}
 	return "find", "grep"
+}
+
+func excludeSchemaProperty() map[string]any {
+	return map[string]any{
+		"description": "Optional exclude paths (comma/space-separated string or array of strings, e.g. 'test/,*.min.js').",
+		"anyOf": []any{
+			map[string]any{"type": "string"},
+			map[string]any{
+				"type":  "array",
+				"items": map[string]any{"type": "string"},
+			},
+		},
+	}
 }
 
 func (e *Engine) registerTools(pi extensions.API) {
@@ -351,9 +388,7 @@ func (e *Engine) registerTools(pi extensions.API) {
 						"type":        "string",
 						"description": "Optional path constraint: directory prefix ('pkg/'), filename ('main.go'), glob ('*.go', 'pkg/**/*.go'), or external path ('../other').",
 					},
-					"exclude": map[string]any{
-						"description": "Optional exclude paths (comma/space-separated string or array of strings, e.g. 'test/,*.min.js').",
-					},
+					"exclude": excludeSchemaProperty(),
 					"limit": map[string]any{
 						"type":        "number",
 						"description": fmt.Sprintf("Max results per page (default %d)", DefaultFindLimit),
@@ -381,7 +416,7 @@ func (e *Engine) registerTools(pi extensions.API) {
 			PromptGuidelines: []string{
 				fmt.Sprintf("%s: prefer bare identifiers as patterns. Literal queries are fastest and automatically fall back to typo-tolerant fuzzy matching on 0 hits.", grepName),
 				fmt.Sprintf("%s: set `definitions_only: true` when looking for symbol declarations (`func`, `type`, `struct`, `class`, `interface`, `fn`, `def`).", grepName),
-				fmt.Sprintf("%s: use `path` for include ('pkg/', '*.go') and `exclude` for noise ('test/,*.min.js').", grepName),
+				fmt.Sprintf("%s: use `path` / `glob` for include ('pkg/', '*.go') and `exclude` for noise ('test/,*.min.js').", grepName),
 			},
 			Parameters: map[string]any{
 				"type": "object",
@@ -398,9 +433,11 @@ func (e *Engine) registerTools(pi extensions.API) {
 						"type":        "string",
 						"description": "Optional path constraint: directory prefix ('pkg/'), filename ('main.go'), glob ('*.go'), or external path.",
 					},
-					"exclude": map[string]any{
-						"description": "Optional exclude paths (comma/space-separated string or array of strings, e.g. 'test/,*.min.js').",
+					"glob": map[string]any{
+						"type":        "string",
+						"description": "Optional file glob filter intersected with `path` (e.g. '*_test.go', '*.ts').",
 					},
+					"exclude": excludeSchemaProperty(),
 					"caseSensitive": map[string]any{
 						"type":        "boolean",
 						"description": "Force case-sensitive matching. Default uses smart-case (case-insensitive when pattern is all lowercase).",
@@ -443,44 +480,66 @@ func (e *Engine) executeFind(ctx context.Context, params map[string]any, cwd str
 	pathParam, _ := params["path"].(string)
 	excludeRaw := params["exclude"]
 	cursorID, _ := params["cursor"].(string)
+	_, hasExplicitLimit := params["limit"]
 	limit := intParam(params, "limit", DefaultFindLimit)
 	if limit < 1 {
 		limit = 1
 	}
-
-	var (
-		finder    *Finder
-		pq        ParsedQuery
-		pageSize  int
-		pageIndex int
-	)
 
 	if cursorID != "" {
 		st, ok := e.getFindCursor(cursorID)
 		if !ok {
 			return agent.ToolResult{}, errors.New("Search cursor expired. Start a new search without the cursor.")
 		}
-		finder = st.finder
-		pq = st.parsed
-		pattern = st.pattern
-		pageSize = st.pageSize
-		pageIndex = st.nextPageIndex
-	} else {
-		f, scopedPath, err := e.resolveFinderForPath(ctx, cwd, pathParam)
-		if err != nil {
-			return agent.ToolResult{}, err
+		pageSz := st.pageSize
+		if hasExplicitLimit {
+			pageSz = limit
 		}
-		parsed, err := ParseFindQuery(scopedPath, pattern, excludeRaw, f.Root())
-		if err != nil {
-			return agent.ToolResult{}, err
+		if st.nextOffset >= len(st.allItems) {
+			return agent.ToolResult{
+				Content: []ai.ContentBlock{ai.TextBlock("No files found matching pattern")},
+				Details: map[string]any{"totalMatched": len(st.allItems), "totalFiles": st.totalFiles, "hasMore": false},
+			}, nil
 		}
-		finder = f
-		pq = parsed
-		pageSize = limit
-		pageIndex = 0
+		end := min(len(st.allItems), st.nextOffset+pageSz)
+		pageItems := st.allItems[st.nextOffset:end]
+		var lines []string
+		for _, it := range pageItems {
+			lines = append(lines, it.File.RelPath+FileAnnotation(it.File.GitStatus, it.File.FrecencyScore))
+		}
+		output := strings.Join(lines, "\n")
+		hasMore := end < len(st.allItems)
+		if hasMore {
+			remaining := len(st.allItems) - end
+			st.nextOffset = end
+			st.pageSize = pageSz
+			nextCur := e.storeFindCursor(st)
+			suf := "es"
+			if remaining == 1 {
+				suf = ""
+			}
+			output += fmt.Sprintf("\n\n[%d more match%s available. cursor=%q to continue]", remaining, suf, nextCur)
+		}
+		return agent.ToolResult{
+			Content: []ai.ContentBlock{ai.TextBlock(output)},
+			Details: map[string]any{
+				"totalMatched": len(st.allItems),
+				"totalFiles":   st.totalFiles,
+				"hasMore":      hasMore,
+			},
+		}, nil
 	}
 
-	res := finder.FileSearch(ctx, pq, pageIndex, pageSize)
+	finder, scopedPath, err := e.resolveFinderForPath(ctx, cwd, pathParam)
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
+	pq, err := ParseFindQuery(scopedPath, pattern, excludeRaw, finder.Root())
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
+
+	res := finder.FileSearch(ctx, pq, 0, limit)
 	if len(res.Items) == 0 {
 		return agent.ToolResult{
 			Content: []ai.ContentBlock{ai.TextBlock("No files found matching pattern")},
@@ -488,15 +547,16 @@ func (e *Engine) executeFind(ctx context.Context, params map[string]any, cwd str
 		}, nil
 	}
 
-	// Weak-match clamping (matching pi-fff formatFindOutput)
+	// Weak-match clamping: NEVER flag exact substring/segment matches as weak, and compare against
+	// per-part average threshold (matching ScorePathFuzzy's per-part mean!).
 	fuzzyText := strings.Join(pq.FuzzyParts, " ")
 	weak := false
-	if len(pq.FuzzyParts) > 0 {
-		topBase := res.Items[0].Score.BaseScore
-		if topBase < WeakScoreThreshold(fuzzyText) {
+	if len(pq.FuzzyParts) > 0 && !res.Items[0].Score.Exact {
+		if res.Items[0].Score.BaseScore < WeakScoreThreshold(fuzzyText) {
 			weak = true
 		}
 	}
+
 	shown := res.Items
 	if weak && len(shown) > FindWeakSampleSize {
 		shown = shown[:FindWeakSampleSize]
@@ -508,21 +568,19 @@ func (e *Engine) executeFind(ctx context.Context, params map[string]any, cwd str
 	}
 	output := strings.Join(lines, "\n")
 
-	shownSoFar := pageIndex*pageSize + len(res.Items)
-	hasMore := len(res.Items) >= pageSize && res.TotalMatched > shownSoFar
-
+	hasMore := !weak && res.TotalMatched > len(shown)
 	var notices []string
 	if weak && len(shown) > 0 && res.TotalMatched > len(shown) {
 		notices = append(notices, fmt.Sprintf("Query %q produced only weak scattered fuzzy matches. Output capped at %d/%d", pattern, len(shown), res.TotalMatched))
 	}
-	if !weak && hasMore {
-		remaining := res.TotalMatched - shownSoFar
+	if hasMore {
+		remaining := res.TotalMatched - len(shown)
 		nextCur := e.storeFindCursor(findCursorState{
-			finder:        finder,
-			parsed:        pq,
-			pattern:       pattern,
-			pageSize:      pageSize,
-			nextPageIndex: pageIndex + 1,
+			allItems:   res.AllItems,
+			totalFiles: res.TotalFiles,
+			pattern:    pattern,
+			pageSize:   limit,
+			nextOffset: len(shown),
 		})
 		suffix := "es"
 		if remaining == 1 {
@@ -539,7 +597,7 @@ func (e *Engine) executeFind(ctx context.Context, params map[string]any, cwd str
 		Details: map[string]any{
 			"totalMatched": res.TotalMatched,
 			"totalFiles":   res.TotalFiles,
-			"pageIndex":    pageIndex,
+			"pageIndex":    0,
 			"hasMore":      hasMore,
 		},
 	}, nil
@@ -553,10 +611,7 @@ func (e *Engine) executeGrep(ctx context.Context, params map[string]any, cwd str
 	}
 	pattern, _ := params["pattern"].(string)
 	pathParam, _ := params["path"].(string)
-	if globAlias, ok := params["glob"].(string); ok && globAlias != "" && pathParam == "" {
-		// Seamless compatibility with built-in grep's `glob` parameter!
-		pathParam = globAlias
-	}
+	globParam, _ := params["glob"].(string)
 	excludeRaw := params["exclude"]
 	cursorID, _ := params["cursor"].(string)
 	defsOnly, _ := params["definitions_only"].(bool)
@@ -564,6 +619,7 @@ func (e *Engine) executeGrep(ctx context.Context, params map[string]any, cwd str
 	ignoreCase, _ := params["ignoreCase"].(bool)
 	forceLiteral, _ := params["literal"].(bool)
 	ctxLines := clampInt(intParam(params, "context", 0), 0, GrepContextMax)
+	_, hasExplicitLimit := params["limit"]
 	limit := clampInt(intParam(params, "limit", DefaultGrepLimit), 1, GrepPageSizeMax)
 
 	if cursorID != "" {
@@ -571,35 +627,33 @@ func (e *Engine) executeGrep(ctx context.Context, params map[string]any, cwd str
 		if !ok {
 			return agent.ToolResult{}, errors.New("Search cursor expired. Start a new search without the cursor.")
 		}
-		res, err := st.finder.Grep(ctx, GrepOptions{
-			Pattern:           st.pattern,
-			Includes:          st.includes,
-			Excludes:          st.excludes,
-			Mode:              st.mode,
-			SmartCase:         st.smartCase,
-			DefinitionsOnly:   st.stage == stageDefinitions || st.stage == stageFuzzyDefinitions,
-			BeforeContext:     st.beforeContext,
-			AfterContext:      st.afterContext,
-			MaxMatchesPerFile: DefaultMaxMatchesPerFile,
-			Offset:            st.nextOffset,
-			PageSize:          st.pageSize,
-		})
-		if err != nil {
-			return agent.ToolResult{}, err
+		pageSz := st.pageSize
+		if hasExplicitLimit {
+			pageSz = limit
 		}
-		out := formatGrepOutput(res.Items)
-		if res.HasMore {
-			st.nextOffset = res.NextOffset
+		if st.nextOffset >= len(st.allItems) {
+			return agent.ToolResult{
+				Content: []ai.ContentBlock{ai.TextBlock("No matches found")},
+				Details: map[string]any{"totalMatched": len(st.allItems), "totalFiles": st.totalFiles},
+			}, nil
+		}
+		end := min(len(st.allItems), st.nextOffset+pageSz)
+		out := formatGrepOutput(st.allItems[st.nextOffset:end])
+		if st.headerNotice != "" {
+			out = "[" + st.headerNotice + "]\n" + out
+		}
+		if end < len(st.allItems) {
+			st.nextOffset = end
+			st.pageSize = pageSz
 			nextID := e.storeGrepCursor(st)
 			out += fmt.Sprintf("\n\n[Continue with cursor=%q]", nextID)
 		}
 		return agent.ToolResult{
 			Content: []ai.ContentBlock{ai.TextBlock(out)},
-			Details: map[string]any{"totalMatched": res.TotalMatched, "totalFiles": res.TotalFiles},
+			Details: map[string]any{"totalMatched": len(st.allItems), "totalFiles": st.totalFiles},
 		}, nil
 	}
 
-	// Guard against wildcard-only regex (`.*`, `.+`, etc.) matching everything
 	trimmedPat := strings.TrimSpace(pattern)
 	hasRegexMeta := !forceLiteral && containsRegexMeta(pattern)
 	if trimmedPat == "" || (hasRegexMeta && wildcardOnlyRe.MatchString(trimmedPat)) {
@@ -614,7 +668,7 @@ func (e *Engine) executeGrep(ctx context.Context, params map[string]any, cwd str
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
-	includes, excludes, err := BuildFileMatcher(scopedPath, excludeRaw, finder.Root())
+	includes, excludes, err := BuildFileMatcher(scopedPath, globParam, excludeRaw, finder.Root())
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
@@ -624,42 +678,28 @@ func (e *Engine) executeGrep(ctx context.Context, params map[string]any, cwd str
 		mode = GrepModeRegex
 	}
 	smartCase := !caseSens
-	if ignoreCase {
-		smartCase = true
-		// Override even uppercase characters when ignoreCase:true is explicitly passed
-	}
-	effectiveSmartCase := smartCase
-	effectivePattern := pattern
 
-	runPass := func(m GrepMode, defOnly bool, inc []PathFilter, beforeCtx, afterCtx, pageSz int) (GrepResult, error) {
-		sc := effectiveSmartCase
-		if ignoreCase {
-			// Force case-insensitive by using regex `(?i)` or lowercasing plain/fuzzy
-			sc = true
-		}
-		res, gErr := finder.Grep(ctx, GrepOptions{
-			Pattern:           effectivePattern,
+	runPass := func(m GrepMode, defOnly bool, inc []PathFilter) (GrepResult, error) {
+		return finder.Grep(ctx, GrepOptions{
+			Pattern:           pattern,
 			Includes:          inc,
 			Excludes:          excludes,
 			Mode:              m,
-			SmartCase:         sc,
+			SmartCase:         smartCase,
+			IgnoreCase:        ignoreCase,
 			DefinitionsOnly:   defOnly,
-			BeforeContext:     beforeCtx,
-			AfterContext:      afterCtx,
+			BeforeContext:     ctxLines,
+			AfterContext:      ctxLines,
 			MaxMatchesPerFile: DefaultMaxMatchesPerFile,
 			Offset:            0,
-			PageSize:          pageSz,
+			PageSize:          limit,
 		})
-		return res, gErr
-	}
-	if ignoreCase && hasUppercase(effectivePattern) && mode != GrepModeRegex {
-		effectivePattern = strings.ToLower(effectivePattern)
 	}
 
 	var (
-		res         GrepResult
-		stage       = stageNormal
-		fuzzyNotice string
+		res          GrepResult
+		stage        = stageNormal
+		headerNotice string
 	)
 	if defsOnly {
 		stage = stageDefinitions
@@ -669,7 +709,7 @@ func (e *Engine) executeGrep(ctx context.Context, params map[string]any, cwd str
 				useMode = GrepModeFuzzy
 			}
 			onlyDefs := stage == stageDefinitions || stage == stageFuzzyDefinitions
-			res, err = runPass(useMode, onlyDefs, includes, ctxLines, ctxLines, limit)
+			res, err = runPass(useMode, onlyDefs, includes)
 			if err != nil {
 				return agent.ToolResult{}, err
 			}
@@ -683,22 +723,25 @@ func (e *Engine) executeGrep(ctx context.Context, params map[string]any, cwd str
 			}
 			stage = next
 		}
+		if len(res.Items) == 0 {
+			headerNotice = "No matching definitions or other matches found."
+		} else {
+			headerNotice = grepStageNotice(stage)
+		}
 	} else {
-		res, err = runPass(mode, false, includes, ctxLines, ctxLines, limit)
+		res, err = runPass(mode, false, includes)
 		if err != nil {
 			return agent.ToolResult{}, err
 		}
-		// Automatic zero-hit typo-tolerant fuzzy fallback on plain queries!
 		if len(res.Items) == 0 && mode == GrepModePlain {
 			fuzzyInc := includes
-			// If caller pinned a misnamed single file (`path` has extension), broaden across workspace
 			lastSeg := filepath.Base(filepath.ToSlash(scopedPath))
 			if hasFileExtension(lastSeg) {
 				fuzzyInc = nil
 			}
-			fuzzyRes, fErr := runPass(GrepModeFuzzy, false, fuzzyInc, 0, 0, limit)
+			fuzzyRes, fErr := runPass(GrepModeFuzzy, false, fuzzyInc)
 			if fErr == nil && len(fuzzyRes.Items) > 0 {
-				fuzzyNotice = "0 exact matches. Maybe you meant this?"
+				headerNotice = "0 exact matches. Maybe you meant this?"
 				res = fuzzyRes
 				mode = GrepModeFuzzy
 				includes = fuzzyInc
@@ -706,9 +749,8 @@ func (e *Engine) executeGrep(ctx context.Context, params map[string]any, cwd str
 		}
 	}
 
-	// If scoped search found 0 matches across all stages, check broader workspace to suggest files!
 	if len(res.Items) == 0 && len(includes) > 0 {
-		if suggested := suggestBroaderFiles(ctx, finder, effectivePattern, mode, effectiveSmartCase, excludes); suggested != "" {
+		if suggested := suggestBroaderFiles(ctx, finder, pattern, mode, smartCase, ignoreCase, excludes); suggested != "" {
 			return agent.ToolResult{
 				Content: []ai.ContentBlock{ai.TextBlock(suggested)},
 				Details: map[string]any{"totalMatched": 0, "totalFiles": res.TotalFiles},
@@ -721,35 +763,25 @@ func (e *Engine) executeGrep(ctx context.Context, params map[string]any, cwd str
 	if res.RegexFallbackError != "" {
 		notices = append(notices, fmt.Sprintf("Invalid regex: %s, used literal match", res.RegexFallbackError))
 	}
+	if res.CappedFileCount > 0 {
+		notices = append(notices, fmt.Sprintf("Per-file match cap (%d) reached in %d file(s)", DefaultMaxMatchesPerFile, res.CappedFileCount))
+	}
 	if res.HasMore {
 		curID := e.storeGrepCursor(grepCursorState{
-			finder:        finder,
-			pattern:       effectivePattern,
-			includes:      includes,
-			excludes:      excludes,
-			mode:          mode,
-			smartCase:     effectiveSmartCase,
-			stage:         stage,
-			beforeContext: ctxLines,
-			afterContext:  ctxLines,
-			pageSize:      limit,
-			nextOffset:    res.NextOffset,
-			foundMatches:  len(res.Items) > 0,
+			allItems:     res.AllItems,
+			totalFiles:   res.TotalFiles,
+			cappedFiles:  res.CappedFileCount,
+			pageSize:     limit,
+			nextOffset:   res.NextOffset,
+			headerNotice: headerNotice,
 		})
 		notices = append(notices, fmt.Sprintf("Continue with cursor=%q", curID))
 	}
 	if len(notices) > 0 {
 		output += "\n\n[" + strings.Join(notices, ". ") + "]"
 	}
-	if fuzzyNotice != "" {
-		output = "[" + fuzzyNotice + "]\n" + output
-	}
-	if defsOnly {
-		if len(res.Items) == 0 {
-			output = "[No matching definitions or other matches found.]\n" + output
-		} else if stageNotice := grepStageNotice(stage); stageNotice != "" {
-			output = "[" + stageNotice + "]\n" + output
-		}
+	if headerNotice != "" {
+		output = "[" + headerNotice + "]\n" + output
 	}
 
 	return agent.ToolResult{
@@ -761,7 +793,7 @@ func (e *Engine) executeGrep(ctx context.Context, params map[string]any, cwd str
 	}, nil
 }
 
-func suggestBroaderFiles(ctx context.Context, finder *Finder, pattern string, mode GrepMode, smartCase bool, excludes []PathFilter) string {
+func suggestBroaderFiles(ctx context.Context, finder *Finder, pattern string, mode GrepMode, smartCase, ignoreCase bool, excludes []PathFilter) string {
 	useMode := mode
 	if useMode == GrepModeFuzzy {
 		useMode = GrepModePlain
@@ -771,6 +803,7 @@ func suggestBroaderFiles(ctx context.Context, finder *Finder, pattern string, mo
 		Excludes:          excludes,
 		Mode:              useMode,
 		SmartCase:         smartCase,
+		IgnoreCase:        ignoreCase,
 		MaxMatchesPerFile: 1,
 		PageSize:          5,
 	})
@@ -904,19 +937,25 @@ func (e *Engine) registerCommands(pi extensions.API) {
 }
 
 func (e *Engine) registerHooks(pi extensions.API) {
+	// Zero-coupling EventBus sync: whenever a background worker (`ext/bgworker`) finishes,
+	// automatically mark the main workspace Finder stale so new worker artifacts are immediately searchable!
+	pi.Events().On("bgworker:completed", func(_ any) {
+		if f := e.Finder(); f != nil {
+			f.MarkStale()
+		}
+	})
+
 	pi.OnSessionStart(func(ctx extensions.Context, _ extensions.SessionStartEvent) error {
 		cwd := ctx.Cwd()
 		if e.scanOptOutReason(cwd) != "" {
 			return nil
 		}
-		// Warm the workspace index asynchronously so session startup returns immediately!
 		go func() {
 			_, _ = e.ensureFinder(context.Background(), cwd)
 		}()
 		return nil
 	})
 
-	// Passive Frecency learning + Live Index Sync + `read` File-Not-Found Fuzzy Suggestion!
 	pi.OnToolResult(func(ctx extensions.Context, ev extensions.ToolResultEvent) (*extensions.ToolResultPatch, error) {
 		switch ev.ToolName {
 		case "read", "write", "edit":
@@ -925,23 +964,20 @@ func (e *Engine) registerHooks(pi extensions.API) {
 			if p == "" {
 				return nil, nil
 			}
+			cleanP := strings.TrimPrefix(p, "@")
 			if !ev.IsError {
 				if f, err := e.ensureFinder(context.Background(), ctx.Cwd()); err == nil {
-					f.NotifyFileTouched(p, ev.ToolName != "read")
+					f.NotifyFileTouched(cleanP, ev.ToolName != "read")
 				}
 				return nil, nil
 			}
-			// When `read` fails with file-not-found, append top fuzzy path matches to save a blind search turn!
+			// When `read` fails with file-not-found, normalize relative/absolute/@/~/ paths and append top fuzzy matches!
 			if ev.ToolName == "read" && e.assistRead {
 				errTxt := extractResultText(ev.Content)
 				low := strings.ToLower(errTxt)
 				if strings.Contains(low, "no such file") || strings.Contains(low, "not exist") || strings.Contains(low, "not found") || strings.Contains(low, "cannot find") {
 					if f, err := e.ensureFinder(context.Background(), ctx.Cwd()); err == nil {
-						queryToken := filepath.ToSlash(strings.TrimPrefix(p, "./"))
-						// Split path segments into fuzzy tokens for best match
-						tokens := strings.FieldsFunc(queryToken, func(r rune) bool {
-							return r == '/' || r == '\\' || r == ' '
-						})
+						tokens := normalizeReadSuggestionTokens(cleanP, f.Root())
 						if len(tokens) > 0 {
 							sr := f.FileSearch(context.Background(), ParsedQuery{FuzzyParts: tokens}, 0, 3)
 							if len(sr.Items) > 0 {
@@ -963,13 +999,45 @@ func (e *Engine) registerHooks(pi extensions.API) {
 				}
 			}
 
-		case "bash", "powershell":
-			// Shell commands may create/delete/checkout files or alter git status -> mark index for lazy refresh!
+		case "bash", "powershell", "bg_task_status":
 			if f := e.Finder(); f != nil {
 				f.MarkStale()
 			}
 		}
 		return nil, nil
+	})
+}
+
+func normalizeReadSuggestionTokens(rawPath, workspaceRoot string) []string {
+	cand := strings.TrimSpace(strings.TrimPrefix(rawPath, "@"))
+	if cand == "" {
+		return nil
+	}
+	if cand == "~" || strings.HasPrefix(cand, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			cand = filepath.Join(home, cand[1:])
+		}
+	}
+	queryRel := cand
+	if filepath.IsAbs(cand) {
+		canonRoot := canonicalPathOrClean(workspaceRoot)
+		canonCand := canonicalNearestAncestor(cand)
+		if rel, err := filepath.Rel(canonRoot, canonCand); err == nil {
+			posixRel := filepath.ToSlash(rel)
+			if posixRel != ".." && !strings.HasPrefix(posixRel, "../") {
+				queryRel = posixRel
+			} else {
+				// Outside workspace: match by filename only
+				queryRel = filepath.Base(cand)
+			}
+		} else {
+			queryRel = filepath.Base(cand)
+		}
+	} else {
+		queryRel = strings.TrimPrefix(filepath.ToSlash(cand), "./")
+	}
+	return strings.FieldsFunc(queryRel, func(r rune) bool {
+		return r == '/' || r == '\\' || r == ' '
 	})
 }
 
@@ -1015,4 +1083,3 @@ func extractResultText(blocks []ai.ContentBlock) string {
 	}
 	return sb.String()
 }
-
