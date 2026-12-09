@@ -12,7 +12,7 @@ Pure Go (`CGO_ENABLED=0`) port of `@earendil-works/pi-coding-agent` (`v1.7.0`), 
 | `pkg/agent` | Stateful `Agent` and multi-turn `RunAgentLoop` (`parallel` & `sequential` tool execution, `steer` & `followUp` queues, `BeforeToolCall`/`AfterToolCall` hooks, nested tool calls, `Abort`) |
 | `pkg/session` | Pi v3 append-only JSONL session tree manager (`id` / `parentId`, lazy file creation, `Branch`, `BranchWithSummary`, `Fork`, `ResetLeaf`, `context_edit`, `label`, v1/v2 → v3 migration) |
 | `pkg/compaction` | Context token estimation, split-turn `FindCutPoint`, iterative LLM summarization, `<read-files>` / `<modified-files>` tracking, and `SummarizeBranch` |
-| `pkg/tools` | Cross-platform built-in coding tools (`read`, `write`, `edit`, `bash`, `powershell`, `grep`, `find`, `ls`), pure-Go oversized inline image downscaling (`<=2000px` / `<4.5MB`), head/tail truncation, and process-tree kill |
+| `pkg/tools` | Cross-platform built-in coding tools (`read`, `write`, `edit`, `bash`, `powershell`, `grep`, `find`, `ls`), pure-Go oversized inline image downscaling (`<=2000px` / `<4.5MB`), O(1) rolling-tail `OutputAccumulator` with 100ms throttled streaming & temp-file spill, non-blocking post-exit pipe drain (`nohup ... & disown` deadlock/zombie immune), 120s default wall-clock timeout (`PI_BASH_DEFAULT_TIMEOUT_SEC`), and `SIGTERM -> SIGKILL` process-tree termination |
 | `pkg/skills` | Agent Skills (`SKILL.md`) discovery across `.pi/skills`, `.agents/skills`, and `<agentDir>/skills`, frontmatter validation/collision diagnostics, `<available_skills>` XML injection, and `/skill:<name>` expansion |
 | `pkg/prompts` | Markdown prompt template loader (`prompts/*.md`) with bash-style `$1`, `$@`, `${N:-default}`, and `${@:N:L}` argument substitution |
 | `pkg/extensions` | 1:1 port of Pi's `ExtensionAPI`, `ExtensionRunner`, `InlineExtension` (including replaceable built-in `mcp`, `codemode`, and `tool-search` extensions), lifecycle & tool hooks, `SendMessage` (`TriggerTurn` / `DeliverAs`), and shared `EventBus` |
@@ -25,6 +25,7 @@ Pure Go (`CGO_ENABLED=0`) port of `@earendil-works/pi-coding-agent` (`v1.7.0`), 
 | `cmd/pi-go` | Standalone CLI supporting `--mode rpc`, `--mode json`, `-p` / `--mode text`, `--skill`, `--prompt-template`, `--no-builtin-tools`, `--tools`, `--agent-dir`, `--session-dir`, `--fork`, and `@file` attachments |
 | `ext/bgworker` | Standalone optional extension for non-blocking Personal Agent background workers (`fresh` & `fork` context modes, explicit file contracts, passive 0-token `Controller.Subscribe` progress stream, idle-aware stall/error-streak watchdog, `WorkerExtensions`, and 100% immutable Prefix KV-Cache) with zero `pkg/*` core coupling |
 | `ext/fff` | Standalone pure-Go (`CGO_ENABLED=0`) port of `@ff-labs/pi-fff`: Smith-Waterman + Damerau-Levenshtein fuzzy file & content search, `definitions_only` 4-stage progressive fallback, Git dirty + frecency ranking, `read` file-not-found fuzzy path hints, and drop-in `find` / `grep` override with zero `pkg/*` core coupling |
+| `ext/bgproc` | Standalone managed background OS process extension (`bg_proc_start`, `bg_proc_status`, `bg_proc_logs`, `bg_proc_stop`) for dev servers, watchers, and daemons — isolated process groups, `/dev/null` stdin, bounded O(1) log ring + disk log files, duplicate-name guard (`restart: true`), startup crash detection, and auto-cleanup on session shutdown |
 
 ## Build & Verify
 
@@ -72,22 +73,24 @@ func StartEmbedded(ctx context.Context, mcpSrv *gomcp.Server, apiKey string) (*s
 }
 ```
 
-## Optional Drop-In Extensions (`ext/fff` & `ext/bgworker`)
+## Optional Drop-In Extensions (`ext/fff`, `ext/bgworker` & `ext/bgproc`)
 
-Both `ext/fff` and `ext/bgworker` plug purely into `pkg/extensions.API` with **zero reverse imports** from `pkg/*` or `cmd/*`, keeping the core 1:1 aligned with upstream `@earendil-works/pi-coding-agent` (`v1.7.0`) while preserving 100% Prefix KV-Cache stability:
+`ext/fff`, `ext/bgworker`, and `ext/bgproc` plug purely into `pkg/extensions.API` with **zero reverse imports** from `pkg/*` or `cmd/*`, keeping the core 1:1 aligned with upstream `@earendil-works/pi-coding-agent` (`v1.7.0`) while preserving 100% Prefix KV-Cache stability:
 
 ```go
 package example
 
 import (
+	"pi-go/ext/bgproc"
 	"pi-go/ext/bgworker"
 	"pi-go/ext/fff"
 	"pi-go/pkg/extensions"
 	"pi-go/pkg/sdk"
 )
 
-func NewPersonalAgentBackend(cwd, apiKey string) (*sdk.Backend, *bgworker.Controller) {
+func NewPersonalAgentBackend(cwd, apiKey string) (*sdk.Backend, *bgworker.Controller, *bgproc.Manager) {
 	fffMain := fff.New(fff.Options{})
+	procExt, procMgr := bgproc.NewWithManager(bgproc.Options{})
 	bgExt, bgCtrl := bgworker.NewWithController(bgworker.Options{
 		MaxConcurrency:   4,
 		WorkerExtensions: []extensions.InlineExtension{fff.New(fff.Options{})},
@@ -104,9 +107,9 @@ func NewPersonalAgentBackend(cwd, apiKey string) (*sdk.Backend, *bgworker.Contro
 		Model:        "deepseek-flash",
 		APIKey:       apiKey,
 		BuiltinTools: true,
-		Extensions:   []extensions.InlineExtension{fffMain, bgExt},
+		Extensions:   []extensions.InlineExtension{fffMain, bgExt, procExt},
 	})
-	return b, bgCtrl
+	return b, bgCtrl, procMgr
 }
 ```
 

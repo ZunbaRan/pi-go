@@ -769,6 +769,7 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 
 			return &agent.ToolCallContext{
 				Cwd:         rt.cwd,
+				Env:         rt.opts.Env,
 				Model:       curModel,
 				Thinking:    curThinking,
 				SessionID:   sessID,
@@ -2328,15 +2329,28 @@ func (rt *SessionRuntime) ExecuteBash(ctx context.Context, command string, exclu
 	}()
 
 	bt := tools.NewBashTool(rt.cwd)
-	res, err := bt.Execute(bashCtx, "user_bash", map[string]any{"command": command}, nil, nil)
-	cancelled := bashCtx.Err() != nil
+	res, err := bt.Execute(bashCtx, "user_bash", map[string]any{"command": command}, nil, &agent.ToolCallContext{
+		Cwd: rt.cwd,
+		Env: rt.opts.Env,
+	})
+	cancelled := bashCtx.Err() != nil || (err != nil && strings.Contains(err.Error(), "Command timed out after"))
 	outTxt := ""
 	if len(res.Content) > 0 {
 		outTxt = res.Content[0].Text
 	}
 	exitCode := 0
+	if sc, ok := res.StructuredContent.(map[string]any); ok {
+		switch ec := sc["exit_code"].(type) {
+		case int:
+			exitCode = ec
+		case float64:
+			exitCode = int(ec)
+		}
+	}
 	if err != nil {
-		exitCode = 1
+		if exitCode == 0 {
+			exitCode = 1
+		}
 		if outTxt == "" {
 			outTxt = err.Error()
 		}

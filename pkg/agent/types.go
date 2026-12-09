@@ -88,6 +88,7 @@ type ExecuteNestedToolFn func(ctx context.Context, name string, args map[string]
 // ToolCallContext provides ambient runtime state to tool implementations.
 type ToolCallContext struct {
 	Cwd         string
+	Env         map[string]string
 	Model       ai.Model
 	Thinking    ai.ThinkingLevel
 	SessionID   string
