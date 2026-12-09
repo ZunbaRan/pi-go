@@ -23,7 +23,8 @@ Pure Go (`CGO_ENABLED=0`) port of `@earendil-works/pi-coding-agent` (`v1.7.0`), 
 | `pkg/rpc` | Strict LF-only JSONL stdin/stdout server implementing Pi 1.7.0 `--mode rpc` (including `get_commands`, `navigate_tree`, `reload`, and `extension_ui_request` / `extension_ui_response`) |
 | `pkg/sdk` | High-level in-process Go embedding `Backend` (matching `agent-lite`'s `agent.Backend` interface & event semantics) |
 | `cmd/pi-go` | Standalone CLI supporting `--mode rpc`, `--mode json`, `-p` / `--mode text`, `--skill`, `--prompt-template`, `--no-builtin-tools`, `--tools`, `--agent-dir`, `--session-dir`, `--fork`, and `@file` attachments |
-| `ext/bgworker` | Standalone optional extension implementing non-blocking Personal Agent background workers (`fresh` & `fork` context modes, explicit file contracts, live status/steer/cancel, and reactive `SendMessage` wakeup) with zero `pkg/*` core coupling |
+| `ext/bgworker` | Standalone optional extension for non-blocking Personal Agent background workers (`fresh` & `fork` context modes, explicit file contracts, passive 0-token `Controller.Subscribe` progress stream, idle-aware stall/error-streak watchdog, `WorkerExtensions`, and 100% immutable Prefix KV-Cache) with zero `pkg/*` core coupling |
+| `ext/fff` | Standalone pure-Go (`CGO_ENABLED=0`) port of `@ff-labs/pi-fff`: Smith-Waterman + Damerau-Levenshtein fuzzy file & content search, `definitions_only` 4-stage progressive fallback, Git dirty + frecency ranking, `read` file-not-found fuzzy path hints, and drop-in `find` / `grep` override with zero `pkg/*` core coupling |
 
 ## Build & Verify
 
@@ -68,6 +69,44 @@ func StartEmbedded(ctx context.Context, mcpSrv *gomcp.Server, apiKey string) (*s
 		return nil, err
 	}
 	return b, nil
+}
+```
+
+## Optional Drop-In Extensions (`ext/fff` & `ext/bgworker`)
+
+Both `ext/fff` and `ext/bgworker` plug purely into `pkg/extensions.API` with **zero reverse imports** from `pkg/*` or `cmd/*`, keeping the core 1:1 aligned with upstream `@earendil-works/pi-coding-agent` (`v1.7.0`) while preserving 100% Prefix KV-Cache stability:
+
+```go
+package example
+
+import (
+	"pi-go/ext/bgworker"
+	"pi-go/ext/fff"
+	"pi-go/pkg/extensions"
+	"pi-go/pkg/sdk"
+)
+
+func NewPersonalAgentBackend(cwd, apiKey string) (*sdk.Backend, *bgworker.Controller) {
+	fffMain := fff.New(fff.Options{})
+	bgExt, bgCtrl := bgworker.NewWithController(bgworker.Options{
+		MaxConcurrency:   4,
+		WorkerExtensions: []extensions.InlineExtension{fff.New(fff.Options{})},
+	})
+
+	// Zero-LLM-token real-time progress stream for host UIs:
+	bgCtrl.Subscribe(func(ev bgworker.ProgressEvent) {
+		_ = ev.Snapshot // ActiveAction, LastNote, LiveOutputTail, RecentSteps, Anomaly
+	})
+
+	b := sdk.New(sdk.Config{
+		Cwd:          cwd,
+		Provider:     "deepseek",
+		Model:        "deepseek-flash",
+		APIKey:       apiKey,
+		BuiltinTools: true,
+		Extensions:   []extensions.InlineExtension{fffMain, bgExt},
+	})
+	return b, bgCtrl
 }
 ```
 
