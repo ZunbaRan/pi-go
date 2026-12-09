@@ -1095,8 +1095,14 @@ func (rt *SessionRuntime) assembleToolsLocked() {
 		return len(opts.ExcludedTools) > 0 && matchesToolFilter(name, opts.ExcludedTools)
 	}
 
+	byName := make(map[string]int)
 	addTool := func(t agent.Tool, si skills.SourceInfo, defaultActive bool) {
-		reg = append(reg, t)
+		if idx, exists := byName[t.Name]; exists {
+			reg[idx] = t
+		} else {
+			byName[t.Name] = len(reg)
+			reg = append(reg, t)
+		}
 		srcs[t.Name] = si
 		if !rt.activatedOnReg[t.Name] {
 			rt.activatedOnReg[t.Name] = true
