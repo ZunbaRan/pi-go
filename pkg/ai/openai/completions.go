@@ -51,7 +51,7 @@ func New() *Driver {
 	}
 	return &Driver{
 		Client:    &http.Client{Transport: transport},
-		UserAgent: "pi-go/1.7.1",
+		UserAgent: "pi-go/1.7.2",
 	}
 }
 

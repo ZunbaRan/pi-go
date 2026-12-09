@@ -23,7 +23,7 @@ import (
 
 // Version is the target upstream Pi release version.
 // Can be overridden via PI_GO_COMPAT_VERSION when testing hosts that pin an older version string.
-const Version = "1.7.1"
+const Version = "1.7.2"
 
 type cliArgs struct {
 	help                bool
