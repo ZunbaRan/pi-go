@@ -150,6 +150,9 @@ func TestBashCancelUnblocksSetsidDetachedPipeHolder(t *testing.T) {
 
 // P0 #3b & P0 #2: Soft SIGTERM allows graceful flush before SIGKILL, and PI_BASH_DEFAULT_TIMEOUT_SEC applies when timeout is omitted!
 func TestBashSIGTERMGracefulFlushAndDefaultTimeoutEnv(t *testing.T) {
+	if tools.DefaultShellTimeoutSeconds != 180.0 || tools.ResolveDefaultShellTimeoutSeconds([]string{}) != 180.0 {
+		t.Fatalf("expected DefaultShellTimeoutSeconds == 180.0 (3m), got %v", tools.DefaultShellTimeoutSeconds)
+	}
 	dir := t.TempDir()
 	flushFile := filepath.Join(dir, "flushed.txt")
 	bashT := tools.NewBashTool(dir)

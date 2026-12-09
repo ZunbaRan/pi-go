@@ -21,9 +21,9 @@ import (
 const (
 	structuredOutputMaxBytes = 1024 * 1024
 
-	// DefaultShellTimeoutSeconds is the safety wall-clock timeout applied when a caller omits `timeout`.
+	// DefaultShellTimeoutSeconds is the safety wall-clock timeout applied when a caller omits `timeout` (180s = 3 minutes).
 	// Override per-call via `timeout`, or globally via `PI_BASH_DEFAULT_TIMEOUT_SEC` (`0` disables default timeout).
-	DefaultShellTimeoutSeconds = 120.0
+	DefaultShellTimeoutSeconds = 180.0
 
 	maxTimeoutSeconds = 2147483.0
 
@@ -51,7 +51,7 @@ type shellExecReport struct {
 }
 
 // ResolveDefaultShellTimeoutSeconds reads PI_BASH_DEFAULT_TIMEOUT_SEC from env (or process environment).
-// Returns DefaultShellTimeoutSeconds (120s) when unset, or 0 when explicitly set to <= 0.
+// Returns DefaultShellTimeoutSeconds (180s) when unset, or 0 when explicitly set to <= 0.
 func ResolveDefaultShellTimeoutSeconds(env []string) float64 {
 	raw := ""
 	const key = "PI_BASH_DEFAULT_TIMEOUT_SEC="
@@ -104,7 +104,7 @@ func resolveShellArgs(shellKind, command string) (string, []string) {
 
 // ExecuteShellCommand runs a local shell command with process-tree cancellation, non-blocking post-exit
 // pipe draining (immune to `nohup ... & disown` pipe-inheritance deadlocks & zombies), and O(1) bounded tail truncation.
-// Pass timeoutSecs == 0 to use ResolveDefaultShellTimeoutSeconds(env) (120s default), or timeoutSecs < 0 for no timeout.
+// Pass timeoutSecs == 0 to use ResolveDefaultShellTimeoutSeconds(env) (180s default), or timeoutSecs < 0 for no timeout.
 func ExecuteShellCommand(
 	ctx context.Context,
 	shellKind, command, cwd string,
@@ -377,7 +377,7 @@ func makeShellTool(name, shellName, snippet string, guidelines []string, default
 			"type": "object",
 			"properties": map[string]any{
 				"command": map[string]any{"type": "string", "description": "Shell command to execute"},
-				"timeout": map[string]any{"type": "number", "description": "Timeout in seconds (optional, defaults to 120s)"},
+				"timeout": map[string]any{"type": "number", "description": "Timeout in seconds (optional, defaults to 180s)"},
 			},
 			"required": []any{"command"},
 		},
