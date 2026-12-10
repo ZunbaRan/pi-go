@@ -7,6 +7,8 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -31,6 +33,13 @@ const (
 	postExitPipeIdleGrace = 150 * time.Millisecond
 	postExitPipeMaxDrain  = 2 * time.Second
 	processTermGrace      = 250 * time.Millisecond
+
+	// ShellCommandEnvVar carries the command string for Windows bash builds (Git Bash / MSYS2 / Cygwin)
+	// so commands >8KB or with newlines are never truncated by Cygwin's argv parser (Pi 1.8.0 #12340).
+	ShellCommandEnvVar = "PI_BASH_COMMAND"
+
+	// WindowsEnvCommandRunner unsets PI_BASH_COMMAND on line 1 (preserving $LINENO) and evals it safely.
+	WindowsEnvCommandRunner = `: "${PI_BASH_COMMAND?pi: the command was not passed in PI_BASH_COMMAND}"; eval -- "unset PI_BASH_COMMAND; $PI_BASH_COMMAND"`
 )
 
 // BashResult matches Pi's RPC BashResult shape, augmented with pipe-drain diagnostics.
@@ -80,26 +89,109 @@ func ResolveDefaultShellTimeoutSeconds(env []string) float64 {
 	return v
 }
 
-func resolveShellArgs(shellKind, command string) (string, []string) {
+var legacyWSLBashRe = regexp.MustCompile(`^[a-z]:\\windows\\(?:system32|sysnative)\\bash\.exe$`)
+
+func normalizeWinPathLower(p string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(p), "/", `\`)
+	for strings.Contains(s, `\\`) {
+		s = strings.ReplaceAll(s, `\\`, `\`)
+	}
+	return strings.ToLower(strings.TrimRight(s, `\`))
+}
+
+// IsLegacyWSLBashPath reports whether path points to Windows' legacy System32/Sysnative bash.exe launcher.
+func IsLegacyWSLBashPath(path string) bool {
+	norm := normalizeWinPathLower(path)
+	if sysRoot := os.Getenv("SystemRoot"); sysRoot != "" && len(sysRoot) >= 3 && sysRoot[1] == ':' && (sysRoot[2] == '\\' || sysRoot[2] == '/') {
+		rootNorm := normalizeWinPathLower(sysRoot)
+		if norm == rootNorm+`\system32\bash.exe` || norm == rootNorm+`\sysnative\bash.exe` {
+			return true
+		}
+		return false
+	}
+	return legacyWSLBashRe.MatchString(norm)
+}
+
+// IsWindowsBashPath reports whether path is a Windows bash build (Git Bash, MSYS2, Cygwin)
+// rather than a WindowsApps WSL Store launcher (which does not inherit Windows env vars).
+func IsWindowsBashPath(path string) bool {
+	if IsLegacyWSLBashPath(path) {
+		return false
+	}
+	norm := normalizeWinPathLower(path)
+	if norm == "" {
+		return false
+	}
+	segs := strings.Split(norm, `\`)
+	name := segs[len(segs)-1]
+	if name != "bash.exe" && name != "bash" {
+		return false
+	}
+	for _, seg := range segs[:len(segs)-1] {
+		if seg == "windowsapps" {
+			return false
+		}
+	}
+	return true
+}
+
+func findWindowsBash() string {
+	var candidates []string
+	if pf := os.Getenv("ProgramFiles"); pf != "" {
+		candidates = append(candidates, filepath.Join(pf, "Git", "bin", "bash.exe"))
+	}
+	if pf86 := os.Getenv("ProgramFiles(x86)"); pf86 != "" {
+		candidates = append(candidates, filepath.Join(pf86, "Git", "bin", "bash.exe"))
+	}
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			return c
+		}
+	}
+	if gitExe, err := exec.LookPath("git.exe"); err == nil {
+		if out, err := exec.Command(gitExe, "var", "GIT_SHELL_PATH").Output(); err == nil {
+			gitShell := strings.ReplaceAll(strings.TrimSpace(string(out)), "/", `\`)
+			const suffix = `\usr\bin\sh.exe`
+			if strings.HasSuffix(strings.ToLower(gitShell), suffix) {
+				bash := gitShell[:len(gitShell)-len(suffix)] + `\bin\bash.exe`
+				if _, err := os.Stat(bash); err == nil {
+					return bash
+				}
+			}
+		}
+	}
+	if p, err := exec.LookPath("bash.exe"); err == nil {
+		return p
+	}
+	return ""
+}
+
+func resolveShellInvocation(shellKind, command string) (bin string, args []string, extraEnv string, stdin string) {
 	if shellKind == "powershell" {
 		if p, err := exec.LookPath("pwsh"); err == nil {
-			return p, []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command}
+			return p, []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command}, "", ""
 		}
-		return "powershell", []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command}
+		return "powershell", []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command}, "", ""
 	}
 	if runtime.GOOS == "windows" {
-		if p, err := exec.LookPath("bash.exe"); err == nil {
-			return p, []string{"-c", command}
+		if p := findWindowsBash(); p != "" {
+			if IsLegacyWSLBashPath(p) {
+				return p, []string{"-s"}, "", command
+			}
+			if IsWindowsBashPath(p) {
+				return p, []string{"-c", WindowsEnvCommandRunner}, ShellCommandEnvVar + "=" + command, ""
+			}
+			return p, []string{"-c", command}, "", ""
 		}
-		return "cmd.exe", []string{"/d", "/s", "/c", command}
+		return "cmd.exe", []string{"/d", "/s", "/c", command}, "", ""
 	}
 	if _, err := os.Stat("/bin/bash"); err == nil {
-		return "/bin/bash", []string{"-c", command}
+		return "/bin/bash", []string{"-c", command}, "", ""
 	}
 	if p, err := exec.LookPath("bash"); err == nil {
-		return p, []string{"-c", command}
+		return p, []string{"-c", command}, "", ""
 	}
-	return "sh", []string{"-c", command}
+	return "sh", []string{"-c", command}, "", ""
 }
 
 // ExecuteShellCommand runs a local shell command with process-tree cancellation, non-blocking post-exit
@@ -154,13 +246,19 @@ func executeShellInternal(
 		defer timer.Stop()
 	}
 
-	bin, args := resolveShellArgs(shellKind, command)
+	bin, args, extraEnv, stdinPayload := resolveShellInvocation(shellKind, command)
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = cwd
 	if len(env) > 0 {
-		cmd.Env = env
+		cmd.Env = append([]string(nil), env...)
 	} else {
 		cmd.Env = os.Environ()
+	}
+	if extraEnv != "" {
+		cmd.Env = append(cmd.Env, extraEnv)
+	}
+	if stdinPayload != "" {
+		cmd.Stdin = strings.NewReader(stdinPayload)
 	}
 	configureProcessGroup(cmd)
 

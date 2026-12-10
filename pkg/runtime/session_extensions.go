@@ -59,6 +59,12 @@ func (rt *SessionRuntime) bindExtensionRunner() {
 				rt.emit(SessionEvent{Type: string(EventEntryAppended), Entry: &eCopy})
 			}
 		},
+		AppendUsage: func(rec extensions.UsageRecord) {
+			if e, err := rt.sessionMgr.AppendUsage(rec.Kind, rec.Provider, rec.Model, rec.Usage, rec.Note); err == nil {
+				eCopy := e
+				rt.emit(SessionEvent{Type: string(EventEntryAppended), Entry: &eCopy})
+			}
+		},
 		SetSessionName: func(name string) {
 			rt.SetSessionName(name)
 		},
@@ -105,6 +111,7 @@ func (rt *SessionRuntime) bindExtensionRunner() {
 					Name:             t.Name,
 					Description:      t.Description,
 					Parameters:       t.Parameters,
+					OutputSchema:     t.OutputSchema,
 					Namespace:        ns,
 					Exposure:         t.Exposure,
 					PromptSnippet:    t.PromptSnippet,
@@ -700,13 +707,46 @@ func fromSystemPromptDraft(d *extensions.SystemPromptDraft) SystemPromptOptions 
 	}
 }
 
+// NavigateTreeResult reports the outcome of navigating the session tree
+// (matching @earendil-works/pi-coding-agent AgentSession.navigateTree).
+type NavigateTreeResult struct {
+	Cancelled    bool
+	Aborted      bool
+	EditorText   string
+	SummaryEntry *session.Entry
+}
+
+// ResolveTreeNavigationTarget resolves where the session leaf moves when navigating to entry.
+// A user message or custom_message moves the leaf to its parent and returns its text for the editor;
+// any other entry becomes the leaf (matching Pi's resolveTreeNavigationTarget).
+func ResolveTreeNavigationTarget(entry session.Entry) (newLeafID *string, editorText string) {
+	if entry.Type == session.EntryTypeMessage && entry.Message != nil && entry.Message.Role == ai.RoleUser {
+		return entry.ParentID, entry.Message.TextContent()
+	}
+	if entry.Type == session.EntryTypeCustomMessage {
+		msgs := session.EntryToContextMessages(entry)
+		if len(msgs) > 0 {
+			editorText = msgs[0].TextContent()
+		}
+		return entry.ParentID, editorText
+	}
+	id := entry.ID
+	return &id, ""
+}
+
 // collectEntriesForBranchSummary collects abandoned entries from oldLeafID back to its lowest
-// common ancestor with targetID (matching Pi's collectEntriesForBranchSummary).
-func collectEntriesForBranchSummary(sm *session.Manager, oldLeafID *string, targetID string) ([]session.Entry, *string) {
-	if oldLeafID == nil || *oldLeafID == "" || *oldLeafID == targetID {
+// common ancestor with newLeafID (nil when navigating to root).
+func collectEntriesForBranchSummary(sm *session.Manager, oldLeafID *string, newLeafID *string) ([]session.Entry, *string) {
+	if oldLeafID == nil || *oldLeafID == "" {
 		return nil, nil
 	}
-	targetBranch := sm.GetBranch(targetID)
+	if newLeafID != nil && *oldLeafID == *newLeafID {
+		return nil, nil
+	}
+	var targetBranch []session.Entry
+	if newLeafID != nil && *newLeafID != "" {
+		targetBranch = sm.GetBranch(*newLeafID)
+	}
 	targetSet := make(map[string]bool, len(targetBranch))
 	for _, e := range targetBranch {
 		targetSet[e.ID] = true
@@ -735,30 +775,42 @@ func collectEntriesForBranchSummary(sm *session.Manager, oldLeafID *string, targ
 // NavigateTree switches the active session leaf to targetID, optionally summarizing the abandoned branch
 // via LLM (matching @earendil-works/pi-coding-agent AgentSession.navigateTree).
 func (rt *SessionRuntime) NavigateTree(ctx context.Context, targetID string, opts extensions.NavigateTreeOptions) (bool, error) {
-	if rt.IsStreaming() {
-		return false, errors.New("wait for the current response to finish before navigating the session tree")
+	res, err := rt.NavigateTreeWithResult(ctx, targetID, opts)
+	return res.Cancelled, err
+}
+
+// NavigateTreeWithResult switches the active session leaf according to targetID (moving to parent and
+// returning EditorText when selecting a user or custom_message entry) and optionally summarizes the abandoned branch.
+func (rt *SessionRuntime) NavigateTreeWithResult(ctx context.Context, targetID string, opts extensions.NavigateTreeOptions) (NavigateTreeResult, error) {
+	if rt.IsStreaming() || rt.isPromptPreflight() {
+		return NavigateTreeResult{}, errors.New("wait for the current response to finish before navigating the session tree")
 	}
 	rt.mu.Lock()
 	if rt.isCompacting {
 		rt.mu.Unlock()
-		return false, errors.New("wait for compaction or tree navigation to finish before navigating the session tree")
+		return NavigateTreeResult{}, errors.New("wait for compaction or tree navigation to finish before navigating the session tree")
 	}
 	rt.mu.Unlock()
 
 	oldLeaf := rt.sessionMgr.LeafID()
-	if oldLeaf != nil && *oldLeaf == targetID {
-		return false, nil
+	targetEntry, ok := rt.sessionMgr.GetEntry(targetID)
+	if !ok {
+		return NavigateTreeResult{}, fmt.Errorf("entry %s not found", targetID)
 	}
-	if _, ok := rt.sessionMgr.GetEntry(targetID); !ok {
-		return false, fmt.Errorf("entry %s not found", targetID)
+
+	newLeafID, editorText := ResolveTreeNavigationTarget(targetEntry)
+	// No-op only when the selected entry is the leaf and stays the leaf.
+	// A user or custom_message at the leaf moves it to the parent; one whose parent is already the leaf still returns editorText.
+	if oldLeaf != nil && *oldLeaf == targetID && newLeafID != nil && *newLeafID == targetID {
+		return NavigateTreeResult{Cancelled: false}, nil
 	}
 
 	curModel := rt.agent.Model()
 	if opts.Summarize && curModel.ID == "" {
-		return false, errors.New("no model available for summarization")
+		return NavigateTreeResult{}, errors.New("no model available for summarization")
 	}
 
-	abandoned, commonAncestor := collectEntriesForBranchSummary(rt.sessionMgr, oldLeaf, targetID)
+	abandoned, commonAncestor := collectEntriesForBranchSummary(rt.sessionMgr, oldLeaf, newLeafID)
 	customInstructions := opts.CustomInstructions
 	replaceInstructions := opts.ReplaceInstructions
 	label := opts.Label
@@ -780,7 +832,7 @@ func (rt *SessionRuntime) NavigateTree(ctx context.Context, targetID string, opt
 		})
 		if res != nil {
 			if res.Cancel {
-				return true, nil
+				return NavigateTreeResult{Cancelled: true}, nil
 			}
 			if res.Summary != nil && opts.Summarize {
 				extSummary = res.Summary
@@ -799,73 +851,80 @@ func (rt *SessionRuntime) NavigateTree(ctx context.Context, targetID string, opt
 	}
 
 	var summaryEntry *session.Entry
-	if opts.Summarize && len(abandoned) > 0 {
-		var summaryText string
-		var details any
-		var branchUsage *ai.Usage
-		if extSummary != nil {
-			summaryText = extSummary.Summary
-			details = extSummary.Details
-		} else {
-			rt.mu.Lock()
-			envCopy := make(map[string]string, len(rt.opts.Env))
-			for k, v := range rt.opts.Env {
-				envCopy[k] = v
-			}
-			explicitKey := rt.opts.APIKey
-			rt.mu.Unlock()
-
-			streamFn := rt.opts.StreamFn
-			if streamFn == nil {
-				streamFn = func(sCtx context.Context, m ai.Model, tx ai.TranscriptContext, sOpts ai.StreamOptions) *ai.EventStream {
-					return rt.registry.Stream(sCtx, m, tx, sOpts)
-				}
-			}
-			sumAPIKey := explicitKey
-			if curModel.API != ai.VirtualModelAPI {
-				sumAPIKey = rt.registry.ResolveAPIKey(curModel.Provider, explicitKey, envCopy)
-			}
-			sumTxt, u, det, err := compaction.SummarizeBranch(ctx, abandoned, compaction.Options{
-				Model:              curModel,
-				StreamFn:           streamFn,
-				APIKey:             sumAPIKey,
-				Env:                envCopy,
-				Thinking:           rt.agent.ThinkingLevel(),
-				CustomInstructions: customInstructions,
-				SessionID:          rt.sessionMgr.SessionID(),
-			})
-			if err != nil {
-				return false, err
-			}
-			summaryText = sumTxt
-			details = det
-			branchUsage = u
+	var summaryText string
+	var details any
+	var branchUsage *ai.Usage
+	hasSummary := false
+	if opts.Summarize && len(abandoned) > 0 && extSummary == nil {
+		rt.mu.Lock()
+		envCopy := make(map[string]string, len(rt.opts.Env))
+		for k, v := range rt.opts.Env {
+			envCopy[k] = v
 		}
+		explicitKey := rt.opts.APIKey
+		rt.mu.Unlock()
 
-		var branchParent *string
-		if targetID != "" {
-			branchParent = &targetID
+		streamFn := rt.opts.StreamFn
+		if streamFn == nil {
+			streamFn = func(sCtx context.Context, m ai.Model, tx ai.TranscriptContext, sOpts ai.StreamOptions) *ai.EventStream {
+				return rt.registry.Stream(sCtx, m, tx, sOpts)
+			}
 		}
-		e, err := rt.sessionMgr.BranchWithSummary(branchParent, summaryText, details, fromExt, branchUsage)
+		sumAPIKey := explicitKey
+		if curModel.API != ai.VirtualModelAPI {
+			sumAPIKey = rt.registry.ResolveAPIKey(curModel.Provider, explicitKey, envCopy)
+		}
+		sumTxt, u, det, err := compaction.SummarizeBranch(ctx, abandoned, compaction.Options{
+			Model:              curModel,
+			StreamFn:           streamFn,
+			APIKey:             sumAPIKey,
+			Env:                envCopy,
+			Thinking:           rt.agent.ThinkingLevel(),
+			CustomInstructions: customInstructions,
+			SessionID:          rt.sessionMgr.SessionID(),
+		})
 		if err != nil {
-			return false, err
+			if ctx.Err() != nil {
+				return NavigateTreeResult{Cancelled: true, Aborted: true}, nil
+			}
+			return NavigateTreeResult{}, err
+		}
+		summaryText = sumTxt
+		details = det
+		branchUsage = u
+		hasSummary = summaryText != ""
+	} else if extSummary != nil {
+		summaryText = extSummary.Summary
+		details = extSummary.Details
+		hasSummary = summaryText != ""
+	}
+
+	if hasSummary {
+		e, err := rt.sessionMgr.BranchWithSummary(newLeafID, summaryText, details, fromExt, branchUsage)
+		if err != nil {
+			return NavigateTreeResult{}, err
 		}
 		summaryEntry = &e
 		eCopy := e
 		rt.emit(SessionEvent{Type: string(EventEntryAppended), Entry: &eCopy})
-	} else {
-		if err := rt.sessionMgr.Branch(targetID); err != nil {
-			return false, err
-		}
-	}
-
-	if label != "" {
-		leaf := rt.sessionMgr.LeafID()
-		if leaf != nil {
-			if le, err := rt.sessionMgr.AppendLabelChange(*leaf, label); err == nil {
+		if label != "" {
+			if le, lErr := rt.sessionMgr.AppendLabelChange(e.ID, label); lErr == nil {
 				leCopy := le
 				rt.emit(SessionEvent{Type: string(EventEntryAppended), Entry: &leCopy})
 			}
+		}
+	} else if newLeafID == nil {
+		rt.sessionMgr.ResetLeaf()
+	} else {
+		if err := rt.sessionMgr.Branch(*newLeafID); err != nil {
+			return NavigateTreeResult{}, err
+		}
+	}
+
+	if label != "" && !hasSummary {
+		if le, err := rt.sessionMgr.AppendLabelChange(targetID, label); err == nil {
+			leCopy := le
+			rt.emit(SessionEvent{Type: string(EventEntryAppended), Entry: &leCopy})
 		}
 	}
 
@@ -886,7 +945,11 @@ func (rt *SessionRuntime) NavigateTree(ctx context.Context, targetID string, opt
 	}
 	_ = replaceInstructions
 	_ = time.Now
-	return false, nil
+	return NavigateTreeResult{
+		Cancelled:    false,
+		EditorText:   editorText,
+		SummaryEntry: summaryEntry,
+	}, nil
 }
 
 // buildSystemDeltaIfChanged computes a structured RoleSystem delta message when Sections

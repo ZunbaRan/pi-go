@@ -1,6 +1,6 @@
 // Package toolsearch implements Pi's Okapi BM25 tool discovery ranker and the
 // "tool_search" dynamic loader for deferred/codemode tools
-// (matching @earendil-works/pi-coding-agent/extensions/tool-search v1.7.0).
+// (matching @earendil-works/pi-codemode/ranking + extensions/tool-search v1.9.0).
 package toolsearch
 
 import (
@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode"
 
 	"pi-go/pkg/agent"
 	"pi-go/pkg/ai"
@@ -20,6 +21,9 @@ import (
 const (
 	ToolName     = "tool_search"
 	DefaultLimit = 8
+
+	nameWeight      = 3.0
+	namespaceWeight = 0.5
 )
 
 // Description matches Pi's exact TOOL_SEARCH_DESCRIPTION.
@@ -35,7 +39,7 @@ var stopWords = map[string]bool{
 var (
 	camelLowerUpper = regexp.MustCompile(`([a-z0-9])([A-Z])`)
 	camelAcronym    = regexp.MustCompile(`([A-Z]+)([A-Z][a-z])`)
-	nonAlphaNum     = regexp.MustCompile(`[^a-z0-9]+`)
+	identNormRe     = regexp.MustCompile(`[^a-z0-9_$]`)
 )
 
 func stem(term string) string {
@@ -53,26 +57,75 @@ func stem(term string) string {
 	return term
 }
 
-// Tokenize splits camelCase and non-alphanumerics, drops stop words, and stems terms.
+func isASCIIAlphaNum(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func isCJKRune(r rune) bool {
+	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul)
+}
+
+// Tokenize splits camelCase and non-word characters, segments spaceless CJK runes,
+// drops English stop words, and stems ASCII terms (matching pi-codemode v1.9.0 tokenize).
 func Tokenize(text string) []string {
 	s := camelLowerUpper.ReplaceAllString(text, "$1 $2")
 	s = camelAcronym.ReplaceAllString(s, "$1 $2")
 	s = strings.ToLower(s)
-	parts := nonAlphaNum.Split(s, -1)
-	var out []string
-	for _, p := range parts {
-		if p == "" || stopWords[p] {
+
+	var rawWords []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			rawWords = append(rawWords, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, r := range s {
+		if isCJKRune(r) {
+			flush()
+			rawWords = append(rawWords, string(r))
 			continue
 		}
-		out = append(out, stem(p))
+		if unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsMark(r) {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+
+	var out []string
+	for _, w := range rawWords {
+		if w == "" || stopWords[w] {
+			continue
+		}
+		if isASCIIAlphaNum(w) {
+			out = append(out, stem(w))
+		} else {
+			out = append(out, w)
+		}
 	}
 	return out
 }
 
-func appendSchemaText(schema any, parts *[]string) {
+func appendSchemaText(schema, root any, parts *[]string, seen map[string]bool) {
 	m, ok := schema.(map[string]any)
 	if !ok || m == nil {
 		return
+	}
+	if ref, ok := m["$ref"].(string); ok && ref != "" {
+		if !seen[ref] {
+			seen[ref] = true
+			if target := ai.ResolveSchemaRef(ref, root); target != nil {
+				appendSchemaText(target, root, parts, seen)
+			}
+		}
 	}
 	if desc, ok := m["description"].(string); ok && desc != "" {
 		*parts = append(*parts, desc)
@@ -85,55 +138,82 @@ func appendSchemaText(schema any, parts *[]string) {
 		sort.Strings(keys)
 		for _, k := range keys {
 			*parts = append(*parts, k)
-			appendSchemaText(props[k], parts)
+			appendSchemaText(props[k], root, parts, seen)
 		}
 	}
-	appendSchemaText(m["items"], parts)
+	appendSchemaText(m["items"], root, parts, seen)
 	for _, k := range []string{"anyOf", "oneOf", "allOf"} {
 		if arr, ok := m[k].([]any); ok {
 			for _, item := range arr {
-				appendSchemaText(item, parts)
+				appendSchemaText(item, root, parts, seen)
 			}
 		}
 	}
 }
 
-// Document represents searchable metadata for a single tool.
-type Document struct {
-	Name string
-	Text string
-}
-
-// CreateDocument constructs a searchable Document from tool metadata and namespace.
-func CreateDocument(tool agent.Tool) Document {
-	parts := []string{
-		tool.Name,
-		strings.ReplaceAll(tool.Name, "_", " "),
-		tool.Description,
-	}
-	appendSchemaText(tool.Parameters, &parts)
-	if tool.Namespace != nil {
-		parts = append(parts, tool.Namespace.Name, tool.Namespace.Description, tool.Namespace.Instructions)
-	}
+// ToolSearchText builds the searchable text of a tool's description and parameters (following local $refs).
+func ToolSearchText(description string, inputSchema map[string]any) string {
+	parts := []string{description}
+	appendSchemaText(inputSchema, inputSchema, &parts, make(map[string]bool))
 	var nonEmpty []string
 	for _, p := range parts {
 		if strings.TrimSpace(p) != "" {
 			nonEmpty = append(nonEmpty, p)
 		}
 	}
-	return Document{
-		Name: tool.Name,
-		Text: strings.Join(nonEmpty, " "),
+	return strings.Join(nonEmpty, " ")
+}
+
+// Document represents searchable metadata for a single tool.
+// NamespaceText should be omitted when searching within a single namespace so shared namespace words
+// do not match every candidate equally (matching pi-codemode v1.9.0 searchCatalog).
+type Document struct {
+	Name          string
+	Text          string
+	NamespaceText string
+}
+
+// CreateDocument constructs a searchable Document from tool metadata and its namespace.
+func CreateDocument(tool agent.Tool) Document {
+	return CreateDocumentWithNamespace(tool, true)
+}
+
+// CreateDocumentWithNamespace constructs a searchable Document, optionally omitting NamespaceText
+// when ranking within a specific namespace.
+func CreateDocumentWithNamespace(tool agent.Tool, includeNamespace bool) Document {
+	nsText := ""
+	if includeNamespace && tool.Namespace != nil {
+		nsParts := []string{tool.Namespace.Name, tool.Namespace.Description, tool.Namespace.Instructions}
+		nsText = strings.TrimSpace(strings.Join(nsParts, " "))
 	}
+	return Document{
+		Name:          tool.Name,
+		Text:          ToolSearchText(tool.Description, tool.Parameters),
+		NamespaceText: nsText,
+	}
+}
+
+func normalizeExactName(name string) string {
+	return identNormRe.ReplaceAllString(strings.ToLower(strings.TrimSpace(name)), "_")
+}
+
+func isExactNameQuery(exactQuery, docName string) bool {
+	if exactQuery == "" {
+		return false
+	}
+	norm := normalizeExactName(docName)
+	return norm == exactQuery || strings.HasSuffix(norm, "__"+exactQuery)
 }
 
 // Match holds a ranked BM25 result.
 type Match struct {
-	Name  string
-	Score float64
+	Name    string
+	Score   float64
+	Covered int
+	Exact   bool
 }
 
-// Ranker implements Okapi BM25 ranking over tool documents.
+// Ranker implements Pi 1.9.0's field-weighted Okapi BM25 ranking over tool documents.
 type Ranker struct {
 	K1 float64
 	B  float64
@@ -144,14 +224,60 @@ func NewRanker() *Ranker {
 	return &Ranker{K1: 1.2, B: 0.75}
 }
 
-// Rank scores documents against query and returns up to limit positive matches.
+type indexedDoc struct {
+	name           string
+	nameTerms      map[string]bool
+	localNameTerms []string
+	textCounts     map[string]int
+	textLength     int
+	namespaceTerms map[string]bool
+}
+
+func indexDocument(d Document) indexedDoc {
+	textCounts := make(map[string]int)
+	textLen := 0
+	for _, t := range Tokenize(d.Text) {
+		textCounts[t]++
+		textLen++
+	}
+	nameTerms := make(map[string]bool)
+	for _, t := range Tokenize(d.Name) {
+		nameTerms[t] = true
+	}
+	segs := strings.Split(d.Name, "__")
+	lastSeg := segs[len(segs)-1]
+	seenLocal := make(map[string]bool)
+	var localTerms []string
+	for _, t := range Tokenize(lastSeg) {
+		if !seenLocal[t] {
+			seenLocal[t] = true
+			localTerms = append(localTerms, t)
+		}
+	}
+	nsTerms := make(map[string]bool)
+	if d.NamespaceText != "" {
+		for _, t := range Tokenize(d.NamespaceText) {
+			nsTerms[t] = true
+		}
+	}
+	return indexedDoc{
+		name:           d.Name,
+		nameTerms:      nameTerms,
+		localNameTerms: localTerms,
+		textCounts:     textCounts,
+		textLength:     textLen,
+		namespaceTerms: nsTerms,
+	}
+}
+
+// Rank scores documents against query and returns up to limit positive matches (exact -> covered -> score -> doc order).
 func (r *Ranker) Rank(query string, docs []Document, limit int) []Match {
 	rawTerms := Tokenize(query)
 	var queryTerms []string
-	seen := make(map[string]bool, len(rawTerms))
+	querySet := make(map[string]bool, len(rawTerms))
 	for _, t := range rawTerms {
-		if !seen[t] {
-			seen[t] = true
+		if !querySet[t] {
+			querySet[t] = true
 			queryTerms = append(queryTerms, t)
 		}
 	}
@@ -159,54 +285,85 @@ func (r *Ranker) Rank(query string, docs []Document, limit int) []Match {
 		return nil
 	}
 
-	termCounts := make([]map[string]int, len(docs))
-	lengths := make([]int, len(docs))
+	indexed := make([]indexedDoc, len(docs))
 	totalLen := 0
-	for i, doc := range docs {
-		counts := make(map[string]int)
-		toks := Tokenize(doc.Text)
-		for _, tok := range toks {
-			counts[tok]++
-		}
-		termCounts[i] = counts
-		lengths[i] = len(toks)
-		totalLen += len(toks)
+	for i, d := range docs {
+		indexed[i] = indexDocument(d)
+		totalLen += indexed[i].textLength
 	}
-	avgLen := float64(totalLen) / float64(len(docs))
+	avgLen := float64(totalLen) / float64(len(indexed))
 	if avgLen == 0 {
 		avgLen = 1
 	}
 
 	idf := make(map[string]float64, len(queryTerms))
-	nDocs := float64(len(docs))
+	nDocs := float64(len(indexed))
+	fullNameBonus := 0.0
 	for _, term := range queryTerms {
 		freq := 0.0
-		for _, counts := range termCounts {
-			if counts[term] > 0 {
+		for i := range indexed {
+			if indexed[i].nameTerms[term] || indexed[i].textCounts[term] > 0 || indexed[i].namespaceTerms[term] {
 				freq++
 			}
 		}
-		idf[term] = math.Log(1.0 + (nDocs-freq+0.5)/(freq+0.5))
+		val := math.Log(1.0 + (nDocs-freq+0.5)/(freq+0.5))
+		idf[term] = val
+		fullNameBonus += val
 	}
 
+	exactQuery := normalizeExactName(query)
 	var matches []Match
-	for i, doc := range docs {
+	for _, doc := range indexed {
+		norm := r.K1 * (1.0 - r.B + r.B*(float64(doc.textLength)/avgLen))
 		score := 0.0
+		covered := 0
 		for _, term := range queryTerms {
-			c := termCounts[i][term]
-			if c == 0 {
-				continue
+			count := float64(doc.textCounts[term])
+			weight := 0.0
+			if doc.nameTerms[term] {
+				weight += nameWeight
 			}
-			fc := float64(c)
-			norm := r.K1 * (1.0 - r.B + r.B*(float64(lengths[i])/avgLen))
-			score += idf[term] * ((fc * (r.K1 + 1.0)) / (fc + norm))
+			if doc.namespaceTerms[term] {
+				weight += namespaceWeight
+			}
+			if count > 0 {
+				weight += (count * (r.K1 + 1.0)) / (count + norm)
+			}
+			if weight > 0 {
+				covered++
+			}
+			score += idf[term] * weight
 		}
-		if score > 0 {
-			matches = append(matches, Match{Name: doc.Name, Score: score})
+		if score == 0 {
+			continue
 		}
+		if len(doc.localNameTerms) > 0 {
+			allLocal := true
+			for _, lt := range doc.localNameTerms {
+				if !querySet[lt] {
+					allLocal = false
+					break
+				}
+			}
+			if allLocal {
+				score += fullNameBonus
+			}
+		}
+		matches = append(matches, Match{
+			Name:    doc.name,
+			Score:   score,
+			Covered: covered,
+			Exact:   isExactNameQuery(exactQuery, doc.name),
+		})
 	}
 
 	sort.SliceStable(matches, func(i, j int) bool {
+		if matches[i].Exact != matches[j].Exact {
+			return matches[i].Exact
+		}
+		if matches[i].Covered != matches[j].Covered {
+			return matches[i].Covered > matches[j].Covered
+		}
 		return matches[i].Score > matches[j].Score
 	})
 	if len(matches) > limit {
@@ -269,7 +426,8 @@ func NewTool(reg RegistryAccess) agent.Tool {
 			if reg.GetAllTools != nil && reg.GetActiveNames != nil {
 				active := reg.GetActiveNames()
 				for _, t := range reg.GetAllTools() {
-					if IsSearchable(t.Exposure) && !slices.Contains(active, t.Name) {
+					// Skip tools whose parameter names providers reject (e.g. MCP tools demoted off direct).
+					if IsSearchable(t.Exposure) && !slices.Contains(active, t.Name) && ai.IsToolSchemaDeclarable(t.Parameters) {
 						candidates = append(candidates, t)
 						byName[t.Name] = t
 					}

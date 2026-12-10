@@ -1,12 +1,14 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -14,7 +16,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -22,6 +26,76 @@ import (
 	"pi-go/pkg/ai"
 	"pi-go/pkg/tools"
 )
+
+const StatelessProtocolVersion = "2026-07-28"
+
+// IsInputSchemaDeclarable reports whether every property name in schema matches ^[a-zA-Z0-9_.-]{1,64}$
+// (matching pi-mcp v1.9.0 isMcpInputSchemaDeclarable).
+func IsInputSchemaDeclarable(schema any) bool {
+	return ai.IsToolSchemaDeclarable(schema)
+}
+
+// ServerSummary extracts a server's one-line summary for system prompts from configured description
+// or server instructions, skipping heading lines ending in ':' when a non-empty line follows
+// (matching pi-mcp v1.9.0 mcpServerSummary).
+func ServerSummary(description, instructions string) string {
+	src := strings.TrimSpace(description)
+	if src == "" {
+		src = strings.TrimSpace(instructions)
+	}
+	if src == "" {
+		return ""
+	}
+	rawLines := strings.Split(src, "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, l := range rawLines {
+		lines = append(lines, strings.TrimSpace(l))
+	}
+	for _, l := range lines {
+		if l != "" && !strings.HasSuffix(l, ":") {
+			return l
+		}
+	}
+	for _, l := range lines {
+		if l != "" {
+			return l
+		}
+	}
+	return ""
+}
+
+func comparableIdent(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			b.WriteByte(c + ('a' - 'A'))
+		case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'):
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// ReachesServer reports whether a script reach set (from codemode.GetScriptReach) touches server,
+// comparing case- and punctuation-insensitively (`tools.MCP__Docs__search` or `tools.mcp.docs.search`).
+func ReachesServer(reachAll bool, tokens []string, server string) bool {
+	if reachAll {
+		return true
+	}
+	ns := comparableIdent(Namespace(server))
+	if ns == "" {
+		return false
+	}
+	for _, tok := range tokens {
+		if strings.Contains(comparableIdent(tok), ns) {
+			return true
+		}
+	}
+	return false
+}
 
 // Namespace returns Pi's canonical MCP namespace for server: mcp__<server>.
 func Namespace(server string) string {
@@ -87,6 +161,78 @@ func expandHome(p string) string {
 	return p
 }
 
+// statelessHTTPClient implements MCP 2026-07-28 stateless JSON-RPC over HTTP (`server/discover` + `_meta`).
+type statelessHTTPClient struct {
+	endpoint string
+	client   *http.Client
+	nextID   atomic.Int64
+}
+
+func (s *statelessHTTPClient) call(ctx context.Context, method string, params map[string]any) (map[string]any, error) {
+	reqParams := make(map[string]any, len(params)+1)
+	for k, v := range params {
+		reqParams[k] = v
+	}
+	meta := map[string]any{
+		"io.modelcontextprotocol/protocolVersion":    StatelessProtocolVersion,
+		"io.modelcontextprotocol/clientInfo":         map[string]any{"name": "pi-go", "version": "1.9.0"},
+		"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+	}
+	if existingMeta, ok := reqParams["_meta"].(map[string]any); ok {
+		for k, v := range existingMeta {
+			if _, reserved := meta[k]; !reserved {
+				meta[k] = v
+			}
+		}
+	}
+	reqParams["_meta"] = meta
+
+	rpcReq := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      s.nextID.Add(1),
+		"method":  method,
+		"params":  reqParams,
+	}
+	bodyBytes, err := json.Marshal(rpcReq)
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, s.endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json, text/event-stream")
+
+	resp, err := s.client.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+
+	var rpcResp struct {
+		Result map[string]any `json:"result"`
+		Error  *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(respBody, &rpcResp); err != nil {
+		return nil, err
+	}
+	if rpcResp.Error != nil {
+		return nil, fmt.Errorf("MCP error (%d): %s", rpcResp.Error.Code, rpcResp.Error.Message)
+	}
+	return rpcResp.Result, nil
+}
+
 // Connection manages a single MCP server connection and its discovered tools/resources.
 type Connection struct {
 	Entry ServerEntry
@@ -96,6 +242,8 @@ type Connection struct {
 	mu           sync.Mutex
 	session      *gomcp.ClientSession
 	serverSess   *gomcp.ServerSession
+	stateless    *statelessHTTPClient
+	stdioCmd     *exec.Cmd
 	tools        []*gomcp.Tool
 	hasResources bool
 	instructions string
@@ -110,27 +258,77 @@ func (c *Connection) timeout() time.Duration {
 	return time.Duration(secs * float64(time.Second))
 }
 
-// Connect establishes (or returns an active) MCP ClientSession.
+// Connect establishes (or returns an active) MCP ClientSession (or stateless 2026-07-28 session).
 func (c *Connection) Connect(ctx context.Context) (*gomcp.ClientSession, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return nil, fmt.Errorf("MCP server %q is closed", c.Entry.Name)
 	}
-	if c.session != nil {
+	if c.session != nil || c.stateless != nil {
 		return c.session, nil
 	}
 	return c.connectLocked(ctx)
+}
+
+func (c *Connection) connectStatelessLocked(ctx context.Context, endpoint string, httpCli *http.Client) error {
+	sc := &statelessHTTPClient{endpoint: endpoint, client: httpCli}
+	disc, err := sc.call(ctx, "server/discover", nil)
+	if err != nil {
+		return err
+	}
+	if inst, ok := disc["instructions"].(string); ok {
+		c.instructions = strings.TrimSpace(inst)
+	}
+	if caps, ok := disc["capabilities"].(map[string]any); ok {
+		if _, hasRes := caps["resources"]; hasRes {
+			c.hasResources = true
+		}
+	}
+	var discovered []*gomcp.Tool
+	var cursor string
+	for page := 0; page < 1000; page++ {
+		var p map[string]any
+		if cursor != "" {
+			p = map[string]any{"cursor": cursor}
+		}
+		resMap, lErr := sc.call(ctx, "tools/list", p)
+		if lErr != nil {
+			break
+		}
+		if rawTools, ok := resMap["tools"]; ok {
+			if b, err := json.Marshal(rawTools); err == nil {
+				var pageTools []*gomcp.Tool
+				if json.Unmarshal(b, &pageTools) == nil {
+					discovered = append(discovered, pageTools...)
+				}
+			}
+		}
+		nextCur, _ := resMap["nextCursor"].(string)
+		if nextCur == "" {
+			break
+		}
+		cursor = nextCur
+	}
+	c.tools = discovered
+	c.stateless = sc
+	return nil
 }
 
 func (c *Connection) connectLocked(ctx context.Context) (*gomcp.ClientSession, error) {
 	cfg := c.Entry.Config
 	client := gomcp.NewClient(&gomcp.Implementation{
 		Name:    "pi-go",
-		Version: "1.7.0",
+		Version: "1.9.0",
 	}, nil)
 
+	connCtx, cancel := context.WithTimeout(ctx, c.timeout())
+	defer cancel()
+
 	var transport gomcp.Transport
+	var httpEndpoint string
+	var httpCli *http.Client
+
 	switch {
 	case cfg.InMemoryServer != nil:
 		srvTrans, cliTrans := gomcp.NewInMemoryTransports()
@@ -146,14 +344,21 @@ func (c *Connection) connectLocked(ctx context.Context) (*gomcp.ClientSession, e
 		for k, v := range cfg.Headers {
 			resolvedHeaders[k] = ai.ResolveConfigValue(v, c.Env)
 		}
-		httpCli := &http.Client{
+		httpCli = &http.Client{
 			Transport: &headerRoundTripper{
 				base:    http.DefaultTransport,
 				headers: resolvedHeaders,
 			},
 		}
+		httpEndpoint = ai.ExpandEnvPlaceholders(cfg.URL, c.Env)
+		if cfg.Protocol == StatelessProtocolVersion {
+			if err := c.connectStatelessLocked(connCtx, httpEndpoint, httpCli); err != nil {
+				return nil, fmt.Errorf("MCP server %q failed stateless discover: %w", c.Entry.Name, err)
+			}
+			return nil, nil
+		}
 		transport = &gomcp.StreamableClientTransport{
-			Endpoint:             ai.ExpandEnvPlaceholders(cfg.URL, c.Env),
+			Endpoint:             httpEndpoint,
 			HTTPClient:           httpCli,
 			DisableStandaloneSSE: true,
 		}
@@ -178,17 +383,26 @@ func (c *Connection) connectLocked(ctx context.Context) (*gomcp.ClientSession, e
 			envSlice = append(envSlice, k+"="+ai.ResolveConfigValue(v, c.Env))
 		}
 		cmd.Env = envSlice
+		// Put stdio MCP child into its own process group so wrapper children exit with the server.
+		tools.ConfigureProcessGroup(cmd)
+		c.stdioCmd = cmd
 		transport = &gomcp.CommandTransport{Command: cmd}
 
 	default:
 		return nil, fmt.Errorf("MCP server %q requires url, command, or InMemoryServer", c.Entry.Name)
 	}
 
-	connCtx, cancel := context.WithTimeout(ctx, c.timeout())
-	defer cancel()
-
 	cs, err := client.Connect(connCtx, transport, nil)
 	if err != nil {
+		// Auto-fallback to stateless MCP 2026-07-28 (`server/discover`) when an HTTP server rejects `initialize`.
+		if httpCli != nil && httpEndpoint != "" && cfg.Protocol != "legacy" {
+			discCtx, discCancel := context.WithTimeout(connCtx, min(c.timeout(), 10*time.Second))
+			discErr := c.connectStatelessLocked(discCtx, httpEndpoint, httpCli)
+			discCancel()
+			if discErr == nil {
+				return nil, nil
+			}
+		}
 		return nil, fmt.Errorf("MCP server %q failed to connect: %w", c.Entry.Name, err)
 	}
 
@@ -231,6 +445,28 @@ func (c *Connection) CallTool(ctx context.Context, toolName string, args map[str
 	callCtx, cancel := context.WithTimeout(ctx, c.timeout())
 	defer cancel()
 
+	c.mu.Lock()
+	sc := c.stateless
+	c.mu.Unlock()
+	if sc != nil {
+		resMap, sErr := sc.call(callCtx, "tools/call", map[string]any{
+			"name":      toolName,
+			"arguments": args,
+		})
+		if sErr != nil {
+			return nil, sErr
+		}
+		b, err := json.Marshal(resMap)
+		if err != nil {
+			return nil, err
+		}
+		var out gomcp.CallToolResult
+		if err := json.Unmarshal(b, &out); err != nil {
+			return nil, err
+		}
+		return &out, nil
+	}
+
 	res, err := cs.CallTool(callCtx, &gomcp.CallToolParams{
 		Name:      toolName,
 		Arguments: args,
@@ -256,14 +492,17 @@ func (c *Connection) CallTool(ctx context.Context, toolName string, args map[str
 	return res, err
 }
 
-// Close shuts down the connection cleanly.
+// Close shuts down the connection cleanly (terminating the full process group for stdio servers).
 func (c *Connection) Close() error {
 	c.mu.Lock()
 	c.closed = true
 	cs := c.session
 	ss := c.serverSess
+	cmd := c.stdioCmd
 	c.session = nil
 	c.serverSess = nil
+	c.stateless = nil
+	c.stdioCmd = nil
 	c.mu.Unlock()
 	if cs != nil {
 		_ = cs.Close()
@@ -271,7 +510,17 @@ func (c *Connection) Close() error {
 	if ss != nil {
 		_ = ss.Close()
 	}
+	if cmd != nil {
+		tools.TerminateProcessGroup(cmd, nil, 150*time.Millisecond)
+	}
 	return nil
+}
+
+// Instructions returns the server's initialize/discover instructions (if connected).
+func (c *Connection) Instructions() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.instructions
 }
 
 // Manager coordinates multiple MCP servers and synthesizes Pi-compatible AgentTools.
@@ -353,16 +602,39 @@ func (m *Manager) ConnectAll(ctx context.Context) ([]agent.Tool, []error) {
 		if hasRes {
 			anyResources = true
 		}
+		summary := ServerSummary(conn.Entry.Config.Description, instructions)
+		if utf8.RuneCountInString(summary) > 250 {
+			r := []rune(summary)
+			summary = strings.TrimRight(string(r[:249]), " \t") + "…"
+		}
 		ns := &agent.ToolNamespace{
 			Name:         Namespace(conn.Entry.Name),
-			Description:  conn.Entry.Config.Description,
+			Aliases:      []string{conn.Entry.Name},
+			Description:  summary,
 			Instructions: instructions,
+		}
+
+		// Like Codex & Pi 1.9.0, all tools on the same server whose names sanitize to the same identifier
+		// receive hash suffixes so neither depends on list order.
+		plainCounts := make(map[string]int, len(srvTools))
+		seenOrig := make(map[string]bool, len(srvTools))
+		for _, mt := range srvTools {
+			if seenOrig[mt.Name] {
+				continue
+			}
+			seenOrig[mt.Name] = true
+			plainCounts[CreateToolName(conn.Entry.Name, mt.Name, nil)]++
 		}
 
 		for _, mt := range srvTools {
 			rawExp := conn.Entry.Config.ToolExposureFor(mt.Name)
 			if rawExp == agent.ExposureHidden {
 				continue
+			}
+			// Auto-demote direct MCP tools with provider-rejected parameter names (e.g. "$vectorSearch")
+			// to codemode exposure so they never break LLM tool declarations.
+			if rawExp == agent.ExposureDirect && !IsInputSchemaDeclarable(mt.InputSchema) {
+				rawExp = agent.ExposureCodemode
 			}
 			if rawExp == agent.ExposureCodemode {
 				hasCodemode = true
@@ -371,7 +643,7 @@ func (m *Manager) ConnectAll(ctx context.Context) ([]agent.Tool, []error) {
 				hasDeferred = true
 			}
 			name := CreateToolName(conn.Entry.Name, mt.Name, func(cand string) bool {
-				return taken[cand]
+				return taken[cand] || plainCounts[cand] > 1
 			})
 			taken[name] = true
 			adapted = append(adapted, adaptMCPTool(conn, mt, name, rawExp, ns, func() bool { return anyResources }))
@@ -483,21 +755,89 @@ func normalizeInputSchema(raw any) map[string]any {
 	return m
 }
 
-func createMCPResultSchema(structuredSchema any) map[string]any {
-	props := map[string]any{
-		"content": map[string]any{
-			"type":  "array",
-			"items": map[string]any{"type": "object"},
-		},
-		"isError": map[string]any{"type": "boolean"},
+var (
+	mcpSchemaDataKeywords = map[string]bool{
+		"const": true, "enum": true, "default": true, "examples": true,
 	}
+	mcpSchemaMapKeywords = map[string]bool{
+		"properties": true, "patternProperties": true, "dependentSchemas": true,
+		"dependencies": true, "$defs": true, "definitions": true,
+	}
+)
+
+func relocateMCPSchema(schema any, pointer string) any {
+	switch v := schema.(type) {
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = relocateMCPSchema(item, pointer)
+		}
+		return out
+	case map[string]any:
+		relocated := make(map[string]any, len(v))
+		for k, val := range v {
+			if k == "$ref" {
+				if s, ok := val.(string); ok && (s == "#" || strings.HasPrefix(s, "#/")) {
+					relocated[k] = pointer + s[1:]
+					continue
+				}
+			}
+			if mcpSchemaDataKeywords[k] {
+				relocated[k] = val
+				continue
+			}
+			if mcpSchemaMapKeywords[k] {
+				if subMap, ok := val.(map[string]any); ok && subMap != nil {
+					mCopy := make(map[string]any, len(subMap))
+					for name, sub := range subMap {
+						mCopy[name] = relocateMCPSchema(sub, pointer)
+					}
+					relocated[k] = mCopy
+					continue
+				}
+			}
+			relocated[k] = relocateMCPSchema(val, pointer)
+		}
+		return relocated
+	default:
+		if schema != nil {
+			if b, err := json.Marshal(schema); err == nil {
+				var asMap any
+				if json.Unmarshal(b, &asMap) == nil {
+					return relocateMCPSchema(asMap, pointer)
+				}
+			}
+		}
+		return schema
+	}
+}
+
+func createMCPResultSchema(structuredSchema any) map[string]any {
+	contentBlockSchema := map[string]any{
+		"title": "McpContent",
+		"type":  "object",
+		"properties": map[string]any{
+			"type":     map[string]any{"enum": []any{"text", "image", "audio", "resource_link", "resource"}},
+			"text":     map[string]any{"type": "string"},
+			"data":     map[string]any{"type": "string"},
+			"mimeType": map[string]any{"type": "string"},
+		},
+		"required":             []any{"type"},
+		"additionalProperties": true,
+	}
+	var sc any = map[string]any{}
 	if structuredSchema != nil {
-		props["structuredContent"] = structuredSchema
+		sc = relocateMCPSchema(structuredSchema, "#/properties/structuredContent")
 	}
 	return map[string]any{
-		"type":       "object",
-		"properties": props,
-		"required":   []any{"content"},
+		"type": "object",
+		"properties": map[string]any{
+			"content":           map[string]any{"type": "array", "items": contentBlockSchema},
+			"structuredContent": sc,
+			"isError":           map[string]any{"type": "boolean"},
+		},
+		"required":             []any{"content"},
+		"additionalProperties": true,
 	}
 }
 
@@ -630,6 +970,17 @@ func limitMCPContent(blocks []ai.ContentBlock) ([]ai.ContentBlock, string) {
 		}
 	}
 	return out, fullPath
+}
+
+// InstructionsFor returns the server instructions discovered for serverName, if connected.
+func (m *Manager) InstructionsFor(serverName string) string {
+	m.mu.Lock()
+	conn := m.byName[serverName]
+	m.mu.Unlock()
+	if conn == nil {
+		return ""
+	}
+	return conn.Instructions()
 }
 
 func (m *Manager) buildResourceTools() []agent.Tool {

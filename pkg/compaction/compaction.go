@@ -1,6 +1,6 @@
 // Package compaction implements context token estimation, split-turn cut-point
 // detection, iterative conversation summarization, and branch summarization
-// (matching @earendil-works/pi-coding-agent/core/compaction v1.7.0).
+// (matching @earendil-works/pi-coding-agent/core/compaction v1.9.0).
 package compaction
 
 import (
@@ -127,6 +127,9 @@ func EstimateTokens(m ai.Message) int {
 			}
 		}
 	case ai.RoleBashExecution:
+		if m.ExcludeFromContext {
+			return 0
+		}
 		chars = len(m.Command) + len(m.Output)
 	case ai.RoleCompactionSummary, ai.RoleBranchSummary:
 		chars = len(m.Summary)

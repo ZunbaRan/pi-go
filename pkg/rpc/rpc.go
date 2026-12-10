@@ -1,5 +1,5 @@
 // Package rpc implements Pi's headless JSONL stdin/stdout RPC protocol
-// (matching @earendil-works/pi-coding-agent/modes/rpc v1.7.0).
+// (matching @earendil-works/pi-coding-agent/modes/rpc v1.9.0).
 package rpc
 
 import (
@@ -425,7 +425,7 @@ func (s *Server) handleLine(ctx context.Context, line []byte, promptWG *sync.Wai
 		if target == "" {
 			target = cmd.EntryID
 		}
-		cancelled, err := s.rt.NavigateTree(ctx, target, extensions.NavigateTreeOptions{
+		res, err := s.rt.NavigateTreeWithResult(ctx, target, extensions.NavigateTreeOptions{
 			Summarize:          cmd.Summarize,
 			CustomInstructions: cmd.CustomInstructions,
 			Label:              cmd.Label,
@@ -434,7 +434,11 @@ func (s *Server) handleLine(ctx context.Context, line []byte, promptWG *sync.Wai
 			s.writeObj(errResp(id, "navigate_tree", err.Error()))
 			return
 		}
-		s.writeObj(okResp(id, "navigate_tree", map[string]any{"cancelled": cancelled}))
+		data := map[string]any{"cancelled": res.Cancelled}
+		if res.EditorText != "" {
+			data["editorText"] = res.EditorText
+		}
+		s.writeObj(okResp(id, "navigate_tree", data))
 
 	case "reload":
 		if err := s.rt.Reload(ctx); err != nil {

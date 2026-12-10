@@ -1,5 +1,5 @@
 // Package agent implements the stateful Agent and multi-turn tool execution loop
-// (matching @earendil-works/pi-agent-core v1.7.0).
+// (matching @earendil-works/pi-agent-core v1.9.0).
 package agent
 
 import (
@@ -39,9 +39,10 @@ const (
 
 // ToolNamespace groups tools (e.g. an MCP server) for Codemode & tool_search.
 type ToolNamespace struct {
-	Name         string `json:"name"`
-	Description  string `json:"description,omitempty"`
-	Instructions string `json:"instructions,omitempty"`
+	Name         string   `json:"name"`
+	Aliases      []string `json:"aliases,omitempty"`
+	Description  string   `json:"description,omitempty"`
+	Instructions string   `json:"instructions,omitempty"`
 }
 
 // ToolResult holds the final or partial outcome returned by an AgentTool.

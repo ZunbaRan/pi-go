@@ -1,6 +1,6 @@
 // Package ai defines the provider-neutral LLM message, transcript, streaming
 // event, model catalog, and pluggable provider/API interfaces (matching
-// @earendil-works/pi-ai v1.7.0).
+// @earendil-works/pi-ai v1.9.0).
 package ai
 
 import (
@@ -685,6 +685,8 @@ func BoolPtr(v bool) *bool { return &v }
 type Model struct {
 	ID               string            `json:"id"`
 	Name             string            `json:"name"`
+	Label            string            `json:"label,omitempty"`
+	Rank             int               `json:"rank,omitempty"`
 	API              string            `json:"api"`
 	Provider         string            `json:"provider"`
 	BaseURL          string            `json:"baseUrl"`

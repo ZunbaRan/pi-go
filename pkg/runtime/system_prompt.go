@@ -1,6 +1,6 @@
 // Package runtime orchestrates Agent, SessionManager, Compaction, Built-in Tools,
 // MCP servers, Tool Search, Codemode, Auto-Retry, and System Prompt assembly
-// (matching @earendil-works/pi-coding-agent/core/agent-session v1.7.0).
+// (matching @earendil-works/pi-coding-agent/core/agent-session v1.9.0).
 package runtime
 
 import (

@@ -1,6 +1,6 @@
 // Package openai implements the "openai-completions" streaming SSE APIDriver
 // with full compatibility for DeepSeek, OpenAI, OpenRouter, Qwen, Z.AI, and
-// local OpenAI-compatible servers (matching @earendil-works/pi-ai v1.7.0).
+// local OpenAI-compatible servers (matching @earendil-works/pi-ai v1.9.0).
 package openai
 
 import (
@@ -51,7 +51,7 @@ func New() *Driver {
 	}
 	return &Driver{
 		Client:    &http.Client{Transport: transport},
-		UserAgent: "pi-go/1.7.2",
+		UserAgent: "pi-go/1.9.0",
 	}
 }
 
@@ -95,6 +95,7 @@ func resolveCompat(m ai.Model) resolvedCompat {
 	idLow := strings.ToLower(m.ID)
 
 	isDeepSeek := prov == "deepseek" || strings.Contains(base, "deepseek.com")
+	isAntLing := prov == "ant-ling" || strings.Contains(base, "api.ant-ling.com")
 	isZai := prov == "zai" || prov == "zai-coding-cn" || strings.Contains(base, "api.z.ai") || strings.Contains(base, "open.bigmodel.cn")
 	isOpenRouter := prov == "openrouter" || strings.Contains(base, "openrouter.ai")
 	isMoonshot := prov == "moonshotai" || prov == "moonshotai-cn" || strings.Contains(base, "api.moonshot.")
@@ -105,12 +106,12 @@ func resolveCompat(m ai.Model) resolvedCompat {
 	isOpenAINative := prov == "openai" || prov == "azure" || strings.Contains(base, "api.openai.com") || strings.Contains(base, ".openai.azure.com")
 	isOpenRouterDevRole := isOpenRouter && (strings.HasPrefix(idLow, "anthropic/") || strings.HasPrefix(idLow, "openai/"))
 
-	isNonStandard := isDeepSeek || isZai || isMoonshot || isOpenRouter || isDashScope || isTogether || isGrok || isNvidia || !isOpenAINative
+	isNonStandard := isDeepSeek || isAntLing || isZai || isMoonshot || isOpenRouter || isDashScope || isTogether || isGrok || isNvidia || !isOpenAINative
 
 	c := resolvedCompat{
 		supportsStore:                               isOpenAINative,
 		supportsDeveloperRole:                       isOpenAINative || isOpenRouterDevRole,
-		supportsReasoningEffort:                     !isZai && !isMoonshot && !isTogether && !isGrok && !isNvidia,
+		supportsReasoningEffort:                     !isZai && !isMoonshot && !isTogether && !isGrok && !isNvidia && !isAntLing,
 		supportsUsageInStreaming:                    true,
 		supportsFinishReason:                        true,
 		maxTokensField:                              "max_completion_tokens",
@@ -121,7 +122,7 @@ func resolveCompat(m ai.Model) resolvedCompat {
 		c.maxTokensField = "max_tokens"
 	}
 	switch {
-	case isDeepSeek:
+	case isDeepSeek, isAntLing:
 		c.thinkingFormat = "deepseek"
 	case isZai:
 		c.thinkingFormat = "zai"
@@ -767,6 +768,7 @@ func convertMessages(model ai.Model, transcript ai.TranscriptContext, compat res
 			}
 
 			var textParts []string
+			var thinkingBlocks []ai.ContentBlock
 			var nonEmptyThinking []ai.ContentBlock
 			var toolCalls []ai.ContentBlock
 			for _, b := range msg.Content {
@@ -776,6 +778,7 @@ func convertMessages(model ai.Model, transcript ai.TranscriptContext, compat res
 						textParts = append(textParts, b.Text)
 					}
 				case ai.ContentThinking:
+					thinkingBlocks = append(thinkingBlocks, b)
 					if strings.TrimSpace(b.Thinking) != "" {
 						nonEmptyThinking = append(nonEmptyThinking, b)
 					}
@@ -784,6 +787,7 @@ func convertMessages(model ai.Model, transcript ai.TranscriptContext, compat res
 				}
 			}
 			assistantText := strings.Join(textParts, "")
+			replay := resolveReasoningReplay(thinkingBlocks, toolCalls)
 
 			if len(nonEmptyThinking) > 0 {
 				if compat.requiresThinkingAsText {
@@ -801,16 +805,21 @@ func convertMessages(model ai.Model, transcript ai.TranscriptContext, compat res
 					if assistantText != "" {
 						assistantMsg["content"] = assistantText
 					}
-					sig := nonEmptyThinking[0].ThinkingSignature
-					if sig == "" {
-						sig = "reasoning_content"
-					}
-					if sig == "reasoning" || sig == "reasoning_content" || sig == "reasoning_text" {
-						var tParts []string
-						for _, tb := range nonEmptyThinking {
-							tParts = append(tParts, tb.Thinking)
+					if replay.kind != "details" {
+						field := replay.field
+						if field == "" {
+							field = "reasoning_content"
 						}
-						assistantMsg[sig] = strings.Join(tParts, "\n")
+						if model.Provider == "opencode-go" && field == "reasoning" {
+							field = "reasoning_content"
+						}
+						if isReasoningField(field) {
+							var tParts []string
+							for _, tb := range nonEmptyThinking {
+								tParts = append(tParts, tb.Thinking)
+							}
+							assistantMsg[field] = strings.Join(tParts, "\n")
+						}
 					}
 				}
 			} else if assistantText != "" {
@@ -835,6 +844,13 @@ func convertMessages(model ai.Model, transcript ai.TranscriptContext, compat res
 					})
 				}
 				assistantMsg["tool_calls"] = wireCalls
+			}
+
+			switch replay.kind {
+			case "details":
+				assistantMsg["reasoning_details"] = replay.details
+			case "opaque":
+				assistantMsg["reasoning_opaque"] = replay.opaque
 			}
 
 			// Critical DeepSeek requirement: multi-turn reasoning conversations require
@@ -982,11 +998,13 @@ type sseChoice struct {
 }
 
 type sseDelta struct {
-	Content          *string       `json:"content"`
-	ReasoningContent *string       `json:"reasoning_content"`
-	Reasoning        *string       `json:"reasoning"`
-	ReasoningText    *string       `json:"reasoning_text"`
-	ToolCalls        []sseToolCall `json:"tool_calls"`
+	Content          *string          `json:"content"`
+	ReasoningContent *string          `json:"reasoning_content"`
+	Reasoning        *string          `json:"reasoning"`
+	ReasoningText    *string          `json:"reasoning_text"`
+	ReasoningOpaque  *string          `json:"reasoning_opaque"`
+	ReasoningDetails []map[string]any `json:"reasoning_details"`
+	ToolCalls        []sseToolCall    `json:"tool_calls"`
 }
 
 type sseToolCall struct {
@@ -1082,6 +1100,29 @@ func consumeSSEStream(
 	hasFinishReason := false
 	byStreamIdx := make(map[int]*activeToolCall)
 	byCallID := make(map[string]*activeToolCall)
+
+	var streamedReasoningDetails []map[string]any
+	var streamedReasoningField string
+	var streamedReasoningOpaque string
+
+	applyStreamedReplayData := func() {
+		if thinkingIdx < 0 || thinkingIdx >= len(output.Content) {
+			return
+		}
+		if len(streamedReasoningDetails) > 0 {
+			if raw, err := marshalNoEscape(streamedReasoningDetails); err == nil {
+				output.Content[thinkingIdx].ThinkingSignature = string(raw)
+			}
+		} else if streamedReasoningOpaque != "" {
+			payload := map[string]any{"reasoning_opaque": streamedReasoningOpaque}
+			if streamedReasoningField != "" {
+				payload["field"] = streamedReasoningField
+			}
+			if raw, err := marshalNoEscape(payload); err == nil {
+				output.Content[thinkingIdx].ThinkingSignature = string(raw)
+			}
+		}
+	}
 
 	ensureText := func() int {
 		if textIdx < 0 {
@@ -1214,19 +1255,7 @@ func consumeSSEStream(
 		}
 
 		delta := choice.Delta
-		if delta.Content != nil && *delta.Content != "" {
-			idx := ensureText()
-			output.Content[idx].Text += *delta.Content
-			snap := output.Clone()
-			stream.Push(ai.AssistantMessageEvent{
-				Type:         ai.AssistantEventTextDelta,
-				ContentIndex: idx,
-				Delta:        *delta.Content,
-				Partial:      &snap,
-			})
-		}
-
-		// Pick first non-empty reasoning field to prevent duplicate concatenation.
+		// Handle reasoning before content so combined reasoning+answer chunks keep thinking before text.
 		var rField, rVal string
 		switch {
 		case delta.ReasoningContent != nil && *delta.ReasoningContent != "":
@@ -1237,6 +1266,10 @@ func consumeSSEStream(
 			rField, rVal = "reasoning_text", *delta.ReasoningText
 		}
 		if rField != "" {
+			if model.Provider == "opencode-go" && rField == "reasoning" {
+				rField = "reasoning_content"
+			}
+			streamedReasoningField = rField
 			idx := ensureThinking(rField)
 			output.Content[idx].Thinking += rVal
 			snap := output.Clone()
@@ -1244,6 +1277,28 @@ func consumeSSEStream(
 				Type:         ai.AssistantEventThinkingDelta,
 				ContentIndex: idx,
 				Delta:        rVal,
+				Partial:      &snap,
+			})
+		}
+		if delta.ReasoningOpaque != nil && *delta.ReasoningOpaque != "" {
+			ensureThinking("")
+			streamedReasoningOpaque = *delta.ReasoningOpaque
+		}
+		for _, rawDetail := range delta.ReasoningDetails {
+			if norm, ok := parseOpenAIReasoningDetail(rawDetail); ok {
+				ensureThinking("")
+				streamedReasoningDetails = appendOpenAIReasoningDetail(streamedReasoningDetails, norm)
+			}
+		}
+
+		if delta.Content != nil && *delta.Content != "" {
+			idx := ensureText()
+			output.Content[idx].Text += *delta.Content
+			snap := output.Clone()
+			stream.Push(ai.AssistantMessageEvent{
+				Type:         ai.AssistantEventTextDelta,
+				ContentIndex: idx,
+				Delta:        *delta.Content,
 				Partial:      &snap,
 			})
 		}
@@ -1269,6 +1324,7 @@ func consumeSSEStream(
 
 	for {
 		if ctx.Err() != nil {
+			applyStreamedReplayData()
 			return errors.New("Request was aborted")
 		}
 		lineBytes, err := br.ReadBytes('\n')
@@ -1277,6 +1333,7 @@ func consumeSSEStream(
 			if line == "" {
 				done, procErr := processEvent()
 				if procErr != nil {
+					applyStreamedReplayData()
 					return procErr
 				}
 				if done {
@@ -1293,10 +1350,12 @@ func consumeSSEStream(
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				if _, procErr := processEvent(); procErr != nil {
+					applyStreamedReplayData()
 					return procErr
 				}
 				break
 			}
+			applyStreamedReplayData()
 			if ctx.Err() != nil {
 				return errors.New("Request was aborted")
 			}
@@ -1325,6 +1384,7 @@ func consumeSSEStream(
 				Partial:      &snap,
 			})
 		case ai.ContentThinking:
+			applyStreamedReplayData()
 			snap := output.Clone()
 			stream.Push(ai.AssistantMessageEvent{
 				Type:         ai.AssistantEventThinkingEnd,
@@ -1386,4 +1446,256 @@ func marshalNoEscape(v any) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// --- OpenAI-completions reasoning_details / reasoning_opaque replay helpers (matching pi-ai v1.9.0) ---
+
+type decodedReasoningSignature struct {
+	kind    string
+	field   string
+	details []map[string]any
+	opaque  string
+}
+
+func isReasoningField(field string) bool {
+	return field == "reasoning_content" || field == "reasoning" || field == "reasoning_text"
+}
+
+func hasValidCommonReasoningDetailFields(d map[string]any) bool {
+	if id, exists := d["id"]; exists && id != nil {
+		if _, ok := id.(string); !ok {
+			return false
+		}
+	}
+	if format, exists := d["format"]; exists && format != nil {
+		if _, ok := format.(string); !ok {
+			return false
+		}
+	}
+	if idx, exists := d["index"]; exists && idx != nil {
+		switch idx.(type) {
+		case float64, int, int64:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isOpenAIReasoningDetail(d map[string]any) bool {
+	if d == nil || !hasValidCommonReasoningDetailFields(d) {
+		return false
+	}
+	typ, _ := d["type"].(string)
+	switch typ {
+	case "reasoning.summary":
+		_, ok := d["summary"].(string)
+		return ok
+	case "reasoning.encrypted":
+		_, ok := d["data"].(string)
+		return ok
+	case "reasoning.text":
+		if _, ok := d["text"].(string); !ok {
+			return false
+		}
+		if sig, exists := d["signature"]; exists && sig != nil {
+			if _, ok := sig.(string); !ok {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func cloneReasoningDetail(d map[string]any) map[string]any {
+	cp := make(map[string]any, len(d)+1)
+	for k, v := range d {
+		cp[k] = v
+	}
+	return cp
+}
+
+// parseOpenAIReasoningDetail validates a streamed reasoning_details delta, normalizing
+// signature-only reasoning.text deltas (where text is nil/omitted) to text: "".
+func parseOpenAIReasoningDetail(d map[string]any) (map[string]any, bool) {
+	if isOpenAIReasoningDetail(d) {
+		return cloneReasoningDetail(d), true
+	}
+	if d != nil && hasValidCommonReasoningDetailFields(d) {
+		typ, _ := d["type"].(string)
+		txt, hasTxt := d["text"]
+		sig, _ := d["signature"].(string)
+		if typ == "reasoning.text" && (!hasTxt || txt == nil) && sig != "" {
+			cp := cloneReasoningDetail(d)
+			cp["text"] = ""
+			return cp, true
+		}
+	}
+	return nil, false
+}
+
+func reasoningDetailIndex(d map[string]any) (int, bool) {
+	v, exists := d["index"]
+	if !exists || v == nil {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case float64:
+		return int(n), true
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+func fillMissingCommonReasoningDetailFields(target, source map[string]any) {
+	if v, ok := target["id"]; !ok || v == nil {
+		if sv, sok := source["id"]; sok && sv != nil {
+			target["id"] = sv
+		}
+	}
+	if s, _ := target["format"].(string); s == "" {
+		if sf, _ := source["format"].(string); sf != "" {
+			target["format"] = sf
+		}
+	}
+	if _, hasIdx := reasoningDetailIndex(target); !hasIdx {
+		if _, sHasIdx := reasoningDetailIndex(source); sHasIdx {
+			target["index"] = source["index"]
+		}
+	}
+}
+
+// appendOpenAIReasoningDetail merges consecutive reasoning.text or reasoning.summary deltas
+// only when they share the same index (or index is omitted on either side); different indices
+// and reasoning.encrypted entries remain discrete.
+func appendOpenAIReasoningDetail(details []map[string]any, detail map[string]any) []map[string]any {
+	if len(details) > 0 {
+		last := details[len(details)-1]
+		dIdx, dHas := reasoningDetailIndex(detail)
+		lIdx, lHas := reasoningDetailIndex(last)
+		sameIndex := !dHas || !lHas || dIdx == lIdx
+		dType, _ := detail["type"].(string)
+		lType, _ := last["type"].(string)
+		if sameIndex && dType == "reasoning.text" && lType == "reasoning.text" {
+			lt, _ := last["text"].(string)
+			dt, _ := detail["text"].(string)
+			last["text"] = lt + dt
+			if dSig, _ := detail["signature"].(string); dSig != "" {
+				if lSig, _ := last["signature"].(string); lSig == "" {
+					last["signature"] = dSig
+				}
+			}
+			fillMissingCommonReasoningDetailFields(last, detail)
+			return details
+		}
+		if sameIndex && dType == "reasoning.summary" && lType == "reasoning.summary" {
+			ls, _ := last["summary"].(string)
+			ds, _ := detail["summary"].(string)
+			last["summary"] = ls + ds
+			fillMissingCommonReasoningDetailFields(last, detail)
+			return details
+		}
+	}
+	return append(details, cloneReasoningDetail(detail))
+}
+
+func decodeThinkingSignature(sig string) (decodedReasoningSignature, bool) {
+	if sig == "" {
+		return decodedReasoningSignature{}, false
+	}
+	if isReasoningField(sig) {
+		return decodedReasoningSignature{kind: "field", field: sig}, true
+	}
+	switch sig[0] {
+	case '[':
+		var arr []map[string]any
+		if json.Unmarshal([]byte(sig), &arr) != nil || len(arr) == 0 {
+			return decodedReasoningSignature{}, false
+		}
+		for _, item := range arr {
+			if !isOpenAIReasoningDetail(item) {
+				return decodedReasoningSignature{}, false
+			}
+		}
+		return decodedReasoningSignature{kind: "details", details: arr}, true
+	case '{':
+		var obj map[string]any
+		if json.Unmarshal([]byte(sig), &obj) != nil {
+			return decodedReasoningSignature{}, false
+		}
+		opaque, _ := obj["reasoning_opaque"].(string)
+		if opaque == "" {
+			return decodedReasoningSignature{}, false
+		}
+		if rawField, exists := obj["field"]; exists && rawField != nil {
+			f, ok := rawField.(string)
+			if !ok || !isReasoningField(f) {
+				return decodedReasoningSignature{}, false
+			}
+			return decodedReasoningSignature{kind: "opaque", field: f, opaque: opaque}, true
+		}
+		return decodedReasoningSignature{kind: "opaque", opaque: opaque}, true
+	default:
+		return decodedReasoningSignature{}, false
+	}
+}
+
+func decodeLegacyToolCallReasoningDetail(thoughtSig string) (map[string]any, bool) {
+	if !strings.HasPrefix(thoughtSig, "{") {
+		return nil, false
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(thoughtSig), &obj) != nil || !isOpenAIReasoningDetail(obj) {
+		return nil, false
+	}
+	typ, _ := obj["type"].(string)
+	id, _ := obj["id"].(string)
+	data, _ := obj["data"].(string)
+	if typ == "reasoning.encrypted" && id != "" && data != "" {
+		return obj, true
+	}
+	return nil, false
+}
+
+func resolveReasoningReplay(thinkingBlocks, toolCalls []ai.ContentBlock) decodedReasoningSignature {
+	sigs := make([]decodedReasoningSignature, len(thinkingBlocks))
+	for i, tb := range thinkingBlocks {
+		if dec, ok := decodeThinkingSignature(tb.ThinkingSignature); ok {
+			sigs[i] = dec
+		}
+	}
+	for _, s := range sigs {
+		if s.kind == "details" {
+			return s
+		}
+	}
+	var legacy []map[string]any
+	for _, tc := range toolCalls {
+		if d, ok := decodeLegacyToolCallReasoningDetail(tc.ThoughtSignature); ok {
+			legacy = append(legacy, d)
+		}
+	}
+	if len(legacy) > 0 {
+		return decodedReasoningSignature{kind: "details", details: legacy}
+	}
+	for i := len(sigs) - 1; i >= 0; i-- {
+		if sigs[i].kind == "opaque" {
+			return sigs[i]
+		}
+	}
+	for i, tb := range thinkingBlocks {
+		if strings.TrimSpace(tb.Thinking) != "" {
+			if sigs[i].kind == "field" {
+				return sigs[i]
+			}
+			break
+		}
+	}
+	return decodedReasoningSignature{}
 }

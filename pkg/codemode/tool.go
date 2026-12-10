@@ -63,15 +63,10 @@ func ReadStore(branch []session.Entry) map[string]any {
 
 // NewTool constructs the `codemode` AgentTool backed by QuickJS-WASI.
 func NewTool(opts ToolOptions) agent.Tool {
-	var listed []agent.Tool
-	if opts.GetListedTools != nil {
-		listed = opts.GetListedTools()
-	}
-
 	return agent.Tool{
 		Name:          ToolName,
 		Label:         ToolName,
-		Description:   BuildDescription(listed, opts.InlineBudget),
+		Description:   CodemodeDescription,
 		PromptSnippet: "Run JavaScript that calls other tools",
 		PromptGuidelines: []string{
 			"Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls.",
@@ -282,17 +277,17 @@ func NewTool(opts ToolOptions) agent.Tool {
 }
 
 func toScriptValue(tool agent.Tool, outcome agent.ToolCallOutcome) (any, error) {
+	if len(tool.OutputSchema) > 0 && outcome.Result.StructuredContent != nil {
+		return outcome.Result.StructuredContent, nil
+	}
+	txt := textOfToolResult(outcome.Result)
 	if outcome.IsError {
-		txt := textOfToolResult(outcome.Result)
 		if txt == "" {
 			txt = fmt.Sprintf("Tool %q failed", tool.Name)
 		}
 		return nil, errors.New(txt)
 	}
-	if len(tool.OutputSchema) > 0 && outcome.Result.StructuredContent != nil {
-		return outcome.Result.StructuredContent, nil
-	}
-	return textOfToolResult(outcome.Result), nil
+	return txt, nil
 }
 
 func textOfToolResult(res agent.ToolResult) string {
@@ -471,25 +466,27 @@ func saveImageBlocks(blocks []ai.ContentBlock) []ai.ContentBlock {
 	return out
 }
 
-func matchesNamespace(nsName, query string) bool {
-	id := ToIdentifier(nsName)
-	qID := ToIdentifier(query)
-	if nsName == query || id == qID {
-		return true
-	}
-	if idx := strings.LastIndex(nsName, "__"); idx >= 0 && nsName[idx+2:] == query {
-		return true
-	}
-	if idx := strings.LastIndex(id, "__"); idx >= 0 && id[idx+2:] == qID {
-		return true
-	}
-	return false
-}
-
 func buildDiscoveryGlobals(callable []agent.Tool, samples map[string]string) []SandboxGlobal {
-	ranker := toolsearch.NewRanker()
+	var (
+		catOnce sync.Once
+		cat     Catalog
+	)
+	getCatalog := func() Catalog {
+		catOnce.Do(func() {
+			cat = BuildCatalog(callable)
+		})
+		return cat
+	}
 
 	return []SandboxGlobal{
+		{
+			Name:   "api",
+			Spread: true,
+			Execute: func(_ context.Context, rawArgs any) (any, error) {
+				arr, _ := rawArgs.([]any)
+				return AnswerAPI(getCatalog(), arr), nil
+			},
+		},
 		{
 			Name:   "searchTools",
 			Spread: true,
@@ -503,7 +500,7 @@ func buildDiscoveryGlobals(callable []agent.Tool, samples map[string]string) []S
 					return nil, errors.New("searchTools() expects a query string")
 				}
 				limit := toolsearch.DefaultLimit
-				nsFilter := ""
+				var within []agent.ToolNamespace
 				if len(arr) >= 2 && arr[1] != nil {
 					if optMap, ok := arr[1].(map[string]any); ok {
 						if lVal, hasL := optMap["limit"].(float64); hasL {
@@ -512,21 +509,20 @@ func buildDiscoveryGlobals(callable []agent.Tool, samples map[string]string) []S
 							}
 							limit = int(lVal)
 						}
-						if nsVal, hasNS := optMap["namespace"].(string); hasNS {
-							nsFilter = nsVal
+						if rawNS, exists := optMap["namespace"]; exists && rawNS != nil {
+							nsVal, isStr := rawNS.(string)
+							if !isStr {
+								return nil, errors.New("searchTools() namespace must be a string")
+							}
+							if nsVal != "" {
+								within = findNamespaces(getCatalog(), nsVal)
+							}
 						}
 					}
 				}
-				var docs []toolsearch.Document
-				for _, tl := range callable {
-					if nsFilter != "" && (tl.Namespace == nil || !matchesNamespace(tl.Namespace.Name, nsFilter)) {
-						continue
-					}
-					docs = append(docs, toolsearch.CreateDocument(tl))
-				}
-				matches := ranker.Rank(query, docs, limit)
-				out := make([]map[string]any, len(matches))
-				for i, m := range matches {
+				found := SearchCatalog(getCatalog(), query, limit, within)
+				out := make([]map[string]any, len(found))
+				for i, m := range found {
 					out[i] = map[string]any{
 						"name":        ToIdentifier(m.Name),
 						"description": samples[m.Name],
@@ -567,18 +563,16 @@ func buildDiscoveryGlobals(callable []agent.Tool, samples map[string]string) []S
 				if !ok {
 					return nil, errors.New("describeNamespace() expects a namespace name")
 				}
-				var foundNS *agent.ToolNamespace
+				matched := findNamespaces(getCatalog(), name)
+				if len(matched) == 0 {
+					return nil, nil
+				}
+				foundNS := matched[0]
 				var names []string
 				for _, tl := range callable {
-					if tl.Namespace != nil && matchesNamespace(tl.Namespace.Name, name) {
-						if foundNS == nil {
-							foundNS = tl.Namespace
-						}
+					if tl.Namespace != nil && tl.Namespace.Name == foundNS.Name {
 						names = append(names, ToIdentifier(tl.Name))
 					}
-				}
-				if foundNS == nil {
-					return nil, nil
 				}
 				res := map[string]any{
 					"name":  foundNS.Name,

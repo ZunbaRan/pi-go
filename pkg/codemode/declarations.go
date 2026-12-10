@@ -3,15 +3,36 @@ package codemode
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"regexp"
 	"sort"
 	"strings"
 
 	"pi-go/pkg/agent"
+	"pi-go/pkg/ai"
 )
 
-var validIdentRe = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
+const (
+	DefaultInputSchemaMaxChars = 16_000
+	maxRefExpansions           = 32
+	maxTagChars                = 80
+	declIndent                 = "  "
+)
+
+var (
+	validIdentRe      = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
+	lineTerminatorsRe = regexp.MustCompile(`[\r\n\x{2028}\x{2029}]`)
+	tagKeywords       = []string{
+		"minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum",
+		"multipleOf", "minLength", "maxLength", "pattern", "format",
+		"minItems", "maxItems",
+	}
+	lowerBoundTags = map[string]bool{
+		"minimum": true, "exclusiveMinimum": true, "minLength": true, "minItems": true,
+	}
+	upperBoundTags = map[string]bool{
+		"maximum": true, "exclusiveMaximum": true, "maxLength": true, "maxItems": true,
+	}
+)
 
 // ToIdentifier converts a tool name into a valid JavaScript identifier (`my-tool` -> `my_tool`).
 func ToIdentifier(name string) string {
@@ -37,125 +58,544 @@ func ToIdentifier(name string) string {
 	return b.String()
 }
 
-// MCPTypeScriptPreamble defines shared CallToolResult<T> types for MCP tools in Codemode descriptions.
-const MCPTypeScriptPreamble = `type TextContent = { type: "text"; text: string };
-type ImageContent = { type: "image"; data: string; mimeType: string };
-type CallToolResult<T = unknown> = {
-  content: Array<TextContent | ImageContent | Record<string, unknown>>;
-  structuredContent?: T;
-  isError?: boolean;
-};`
+type schemaTypeContext struct {
+	root       any
+	resolving  map[string]bool
+	expansions int
+	tags       bool
+}
 
-// SchemaToType renders a JSON Schema map as a compact TypeScript type expression.
+func unionTypes(types []string) string {
+	var uniq []string
+	seen := make(map[string]bool, len(types))
+	for _, t := range types {
+		if t == "unknown" {
+			return "unknown"
+		}
+		if !seen[t] {
+			seen[t] = true
+			uniq = append(uniq, t)
+		}
+	}
+	if len(uniq) == 0 {
+		return "never"
+	}
+	return strings.Join(uniq, " | ")
+}
+
+func marshalJSONLiteral(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "unknown"
+	}
+	return string(b)
+}
+
+func propertyKey(name string) string {
+	if validIdentRe.MatchString(name) {
+		return name
+	}
+	return marshalJSONLiteral(name)
+}
+
+// SchemaToType renders a JSON Schema value as a TypeScript type expression (following local $refs,
+// supporting constraint tags and falling back without tags / to "unknown" past DefaultInputSchemaMaxChars).
 func SchemaToType(schema any) string {
+	return SchemaToTypeWithMax(schema, 0)
+}
+
+// SchemaToTypeWithMax renders schema to a TypeScript type capped at maxChars (0 = unlimited).
+func SchemaToTypeWithMax(schema any, maxChars int) string {
+	render := func(tags bool) string {
+		ctx := &schemaTypeContext{
+			root:      schema,
+			resolving: make(map[string]bool),
+			tags:      tags,
+		}
+		return toTSType(schema, ctx)
+	}
+	typed := render(true)
+	if maxChars <= 0 || len(typed) <= maxChars {
+		return typed
+	}
+	untagged := render(false)
+	if len(untagged) <= maxChars {
+		return untagged
+	}
+	return "unknown"
+}
+
+func toTSType(schema any, ctx *schemaTypeContext) string {
+	if b, isBool := schema.(bool); isBool {
+		if b {
+			return "unknown"
+		}
+		return "never"
+	}
 	m, ok := schema.(map[string]any)
 	if !ok || m == nil {
 		return "unknown"
 	}
-	if c, hasConst := m["const"]; hasConst {
-		b, _ := json.Marshal(c)
-		return string(b)
-	}
-	if enumSlice, ok := m["enum"].([]any); ok && len(enumSlice) > 0 {
-		parts := make([]string, 0, len(enumSlice))
-		for _, v := range enumSlice {
-			b, _ := json.Marshal(v)
-			parts = append(parts, string(b))
-		}
-		return strings.Join(parts, " | ")
-	}
-	for _, combKey := range []string{"anyOf", "oneOf"} {
-		if arr, ok := m[combKey].([]any); ok && len(arr) > 0 {
-			var parts []string
-			seen := make(map[string]bool)
-			for _, item := range arr {
-				t := SchemaToType(item)
-				if t == "unknown" {
-					return "unknown"
-				}
-				if !seen[t] {
-					seen[t] = true
-					parts = append(parts, t)
-				}
-			}
-			return strings.Join(parts, " | ")
-		}
-	}
-
-	typ, _ := m["type"].(string)
-	switch typ {
-	case "string":
-		return "string"
-	case "number", "integer":
-		return "number"
-	case "boolean":
-		return "boolean"
-	case "null":
-		return "null"
-	case "array":
-		if items, ok := m["items"].(map[string]any); ok {
-			return fmt.Sprintf("Array<%s>", SchemaToType(items))
-		}
-		return "unknown[]"
-	case "object", "":
-		props, hasProps := m["properties"].(map[string]any)
-		if !hasProps && typ == "" {
+	if ref, ok := m["$ref"].(string); ok && ref != "" {
+		if ctx.resolving[ref] || ctx.expansions >= maxRefExpansions {
 			return "unknown"
 		}
-		reqSet := make(map[string]bool)
-		switch req := m["required"].(type) {
-		case []any:
-			for _, r := range req {
-				if s, ok := r.(string); ok {
-					reqSet[s] = true
+		target := ai.ResolveSchemaRef(ref, ctx.root)
+		if target == nil {
+			return "unknown"
+		}
+		ctx.expansions++
+		ctx.resolving[ref] = true
+		defer delete(ctx.resolving, ref)
+		return toTSType(target, ctx)
+	}
+	if c, hasConst := m["const"]; hasConst {
+		return marshalJSONLiteral(c)
+	}
+	if enumSlice, ok := m["enum"].([]any); ok {
+		parts := make([]string, 0, len(enumSlice))
+		for _, v := range enumSlice {
+			parts = append(parts, marshalJSONLiteral(v))
+		}
+		return unionTypes(parts)
+	}
+	for _, combKey := range []string{"anyOf", "oneOf"} {
+		if arr, ok := m[combKey].([]any); ok {
+			parts := make([]string, 0, len(arr))
+			for _, item := range arr {
+				parts = append(parts, toTSType(item, ctx))
+			}
+			return unionTypes(parts)
+		}
+	}
+	if allArr, ok := m["allOf"].([]any); ok {
+		var parts []string
+		for _, item := range allArr {
+			p := toTSType(item, ctx)
+			if p != "unknown" {
+				if strings.Contains(p, " | ") {
+					p = "(" + p + ")"
 				}
-			}
-		case []string:
-			for _, s := range req {
-				reqSet[s] = true
+				parts = append(parts, p)
 			}
 		}
-		if len(props) == 0 {
-			if add, ok := m["additionalProperties"]; ok && add == false {
-				return "{}"
-			}
-			return "{ [key: string]: unknown }"
+		if len(parts) == 0 {
+			return "unknown"
 		}
-		names := make([]string, 0, len(props))
-		for k := range props {
-			names = append(names, k)
-		}
-		sort.Strings(names)
-		members := make([]string, 0, len(names))
-		for _, name := range names {
-			key := name
-			if !validIdentRe.MatchString(name) {
-				b, _ := json.Marshal(name)
-				key = string(b)
+		return strings.Join(parts, " & ")
+	}
+	if typeArr, ok := m["type"].([]any); ok {
+		parts := make([]string, 0, len(typeArr))
+		for _, entry := range typeArr {
+			cp := make(map[string]any, len(m))
+			for k, v := range m {
+				cp[k] = v
 			}
-			opt := "?"
-			if reqSet[name] {
-				opt = ""
-			}
-			members = append(members, fmt.Sprintf("%s%s: %s;", key, opt, SchemaToType(props[name])))
+			cp["type"] = entry
+			parts = append(parts, toTSType(cp, ctx))
 		}
-		return "{ " + strings.Join(members, " ") + " }"
+		return unionTypes(parts)
+	}
+	if typeSlice, ok := m["type"].([]string); ok {
+		parts := make([]string, 0, len(typeSlice))
+		for _, entry := range typeSlice {
+			cp := make(map[string]any, len(m))
+			for k, v := range m {
+				cp[k] = v
+			}
+			cp["type"] = entry
+			parts = append(parts, toTSType(cp, ctx))
+		}
+		return unionTypes(parts)
+	}
+
+	typ, hasType := m["type"].(string)
+	switch {
+	case typ == "string":
+		return "string"
+	case typ == "number" || typ == "integer":
+		return "number"
+	case typ == "boolean":
+		return "boolean"
+	case typ == "null":
+		return "null"
+	case typ == "array":
+		return arrayTSType(m, ctx)
+	case typ == "object":
+		return objectTSType(m, ctx)
+	case !hasType || typ == "":
+		_, hasProps := m["properties"]
+		_, hasAdd := m["additionalProperties"]
+		_, hasReq := m["required"]
+		if hasProps || hasAdd || hasReq {
+			return objectTSType(m, ctx)
+		}
+		_, hasItems := m["items"]
+		_, hasPrefix := m["prefixItems"]
+		if hasItems || hasPrefix {
+			return arrayTSType(m, ctx)
+		}
+		return "unknown"
 	default:
 		return "unknown"
 	}
 }
 
-func isMCPResultSchema(schema map[string]any) bool {
-	if schema == nil {
-		return false
+func arrayTSType(m map[string]any, ctx *schemaTypeContext) string {
+	if items, exists := m["items"]; exists && items != nil {
+		if _, isArr := items.([]any); !isArr {
+			return fmt.Sprintf("Array<%s>", toTSType(items, ctx))
+		}
 	}
-	props, ok := schema["properties"].(map[string]any)
-	if !ok {
-		return false
+	var tuple []any
+	if p, ok := m["prefixItems"].([]any); ok {
+		tuple = p
+	} else if it, ok := m["items"].([]any); ok {
+		tuple = it
 	}
-	_, hasContent := props["content"]
-	_, hasIsErr := props["isError"]
-	return hasContent && hasIsErr
+	if len(tuple) > 0 {
+		parts := make([]string, len(tuple))
+		for i, item := range tuple {
+			parts[i] = toTSType(item, ctx)
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	}
+	return "unknown[]"
+}
+
+func extractRequiredSet(raw any) map[string]bool {
+	out := make(map[string]bool)
+	switch req := raw.(type) {
+	case []any:
+		for _, r := range req {
+			if s, ok := r.(string); ok {
+				out[s] = true
+			}
+		}
+	case []string:
+		for _, s := range req {
+			out[s] = true
+		}
+	}
+	return out
+}
+
+func asNumber(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	default:
+		return 0, false
+	}
+}
+
+func formatSchemaNumber(f float64) string {
+	if f == float64(int64(f)) {
+		return fmt.Sprintf("%d", int64(f))
+	}
+	return fmt.Sprintf("%g", f)
+}
+
+func constraintTags(raw any) string {
+	prop, ok := raw.(map[string]any)
+	if !ok || prop == nil {
+		return ""
+	}
+	var variants []any
+	if a, ok := prop["anyOf"].([]any); ok {
+		variants = a
+	} else if o, ok := prop["oneOf"].([]any); ok {
+		variants = o
+	}
+	var nonNull []map[string]any
+	for _, v := range variants {
+		if vm, ok := v.(map[string]any); ok && vm != nil {
+			if t, _ := vm["type"].(string); t != "null" {
+				nonNull = append(nonNull, vm)
+			}
+		}
+	}
+	branches := []map[string]any{prop}
+	if len(nonNull) == 1 {
+		branches = append(branches, nonNull[0])
+	}
+
+	normBranches := make([]map[string]any, len(branches))
+	for i, b := range branches {
+		cp := make(map[string]any, len(b))
+		for k, v := range b {
+			cp[k] = v
+		}
+		if exMin, ok := cp["exclusiveMinimum"].(bool); ok && exMin {
+			cp["exclusiveMinimum"] = cp["minimum"]
+			delete(cp, "minimum")
+		}
+		if exMax, ok := cp["exclusiveMaximum"].(bool); ok && exMax {
+			cp["exclusiveMaximum"] = cp["maximum"]
+			delete(cp, "maximum")
+		}
+		normBranches[i] = cp
+	}
+
+	var tags []string
+	isInt := false
+	for _, b := range normBranches {
+		switch tv := b["type"].(type) {
+		case string:
+			if tv == "integer" {
+				isInt = true
+			}
+		case []any:
+			for _, item := range tv {
+				if item == "integer" {
+					isInt = true
+				}
+			}
+		case []string:
+			for _, item := range tv {
+				if item == "integer" {
+					isInt = true
+				}
+			}
+		}
+	}
+	if isInt {
+		tags = append(tags, "@integer")
+	}
+
+	for _, kw := range tagKeywords {
+		if lowerBoundTags[kw] || upperBoundTags[kw] {
+			var nums []float64
+			for _, b := range normBranches {
+				if n, ok := asNumber(b[kw]); ok {
+					nums = append(nums, n)
+				}
+			}
+			if len(nums) == 0 {
+				continue
+			}
+			chosen := nums[0]
+			for _, n := range nums[1:] {
+				if lowerBoundTags[kw] && n > chosen {
+					chosen = n
+				} else if upperBoundTags[kw] && n < chosen {
+					chosen = n
+				}
+			}
+			tags = append(tags, fmt.Sprintf("@%s %s", kw, formatSchemaNumber(chosen)))
+			continue
+		}
+		seenVals := make(map[string]bool)
+		for _, b := range normBranches {
+			var rendered string
+			if n, ok := asNumber(b[kw]); ok {
+				rendered = formatSchemaNumber(n)
+			} else if s, ok := b[kw].(string); ok {
+				rendered = s
+			} else {
+				continue
+			}
+			if !seenVals[rendered] {
+				seenVals[rendered] = true
+				tags = append(tags, fmt.Sprintf("@%s %s", kw, rendered))
+			}
+		}
+	}
+
+	for _, b := range normBranches {
+		if u, ok := b["uniqueItems"].(bool); ok && u {
+			tags = append(tags, "@uniqueItems")
+			break
+		}
+	}
+	if defVal, hasDef := prop["default"]; hasDef && defVal != nil {
+		tags = append(tags, "@default "+marshalJSONLiteral(defVal))
+	}
+	if dep, ok := prop["deprecated"].(bool); ok && dep {
+		tags = append(tags, "@deprecated")
+	}
+
+	var kept []string
+	for _, tg := range tags {
+		if len(tg) > maxTagChars {
+			continue
+		}
+		escaped := lineTerminatorsRe.ReplaceAllStringFunc(tg, func(ch string) string {
+			r := []rune(ch)[0]
+			return fmt.Sprintf(`\u%04x`, r)
+		})
+		kept = append(kept, escaped)
+	}
+	return strings.Join(kept, " ")
+}
+
+func objectTSType(m map[string]any, ctx *schemaTypeContext) string {
+	props, _ := m["properties"].(map[string]any)
+	reqSet := extractRequiredSet(m["required"])
+
+	names := make([]string, 0, len(props))
+	for k := range props {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+
+	members := make([]string, 0, len(names)+1)
+	for _, name := range names {
+		opt := "?"
+		if reqSet[name] {
+			opt = ""
+		}
+		members = append(members, fmt.Sprintf("%s%s: %s;", propertyKey(name), opt, toTSType(props[name], ctx)))
+	}
+
+	add, hasAdd := m["additionalProperties"]
+	if hasAdd && add != nil && add != false {
+		t := "unknown"
+		if add != true {
+			t = toTSType(add, ctx)
+		}
+		members = append(members, fmt.Sprintf("[key: string]: %s;", t))
+	} else if !hasAdd && len(names) == 0 {
+		members = append(members, "[key: string]: unknown;")
+	}
+
+	if len(members) == 0 {
+		return "{}"
+	}
+
+	comments := make([][]string, len(names))
+	hasAnyComment := false
+	for i, name := range names {
+		var lines []string
+		if pm, ok := props[name].(map[string]any); ok && pm != nil {
+			if desc, ok := pm["description"].(string); ok && strings.TrimSpace(desc) != "" {
+				for _, l := range lineTerminatorsRe.Split(strings.TrimSpace(desc), -1) {
+					if tl := strings.TrimSpace(l); tl != "" {
+						lines = append(lines, tl)
+					}
+				}
+			}
+		}
+		if ctx.tags {
+			if tg := constraintTags(props[name]); tg != "" {
+				lines = append(lines, tg)
+			}
+		}
+		if len(lines) > 0 {
+			hasAnyComment = true
+		}
+		comments[i] = lines
+	}
+
+	if !hasAnyComment {
+		return "{ " + strings.Join(members, " ") + " }"
+	}
+
+	outLines := []string{"{"}
+	for i, cm := range comments {
+		for _, cl := range cm {
+			outLines = append(outLines, declIndent+"// "+cl)
+		}
+		outLines = append(outLines, declIndent+strings.ReplaceAll(members[i], "\n", "\n"+declIndent))
+	}
+	for _, extra := range members[len(names):] {
+		outLines = append(outLines, declIndent+extra)
+	}
+	outLines = append(outLines, "}")
+	return strings.Join(outLines, "\n")
+}
+
+func followSchemaRef(schema, root any) map[string]any {
+	seen := make(map[string]bool)
+	cur := schema
+	for {
+		m, ok := cur.(map[string]any)
+		if !ok || m == nil {
+			return nil
+		}
+		ref, ok := m["$ref"].(string)
+		if !ok || ref == "" || seen[ref] {
+			return m
+		}
+		target := ai.ResolveSchemaRef(ref, root)
+		tm, ok := target.(map[string]any)
+		if !ok || tm == nil {
+			return m
+		}
+		seen[ref] = true
+		cur = tm
+	}
+}
+
+func describeFields(schema, root any, depth int) string {
+	resolved := followSchemaRef(schema, root)
+	if resolved == nil {
+		return ""
+	}
+	typ, _ := resolved["type"].(string)
+	props, hasProps := resolved["properties"].(map[string]any)
+	if typ != "object" || !hasProps || props == nil {
+		return ""
+	}
+	reqSet := extractRequiredSet(resolved["required"])
+	names := make([]string, 0, len(props))
+	for k := range props {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+
+	fields := make([]string, 0, len(names))
+	for _, name := range names {
+		field := props[name]
+		resolvedField := followSchemaRef(field, root)
+		nested := ""
+		if resolvedField != nil {
+			if c, hasConst := resolvedField["const"]; hasConst {
+				nested = marshalJSONLiteral(c)
+			} else if depth > 0 {
+				nested = describeFields(field, root, depth-1)
+			}
+		}
+		opt := "?"
+		if reqSet[name] {
+			opt = ""
+		}
+		entry := name + opt
+		if nested != "" {
+			entry += ": " + nested
+		}
+		fields = append(fields, entry)
+	}
+	return "{ " + strings.Join(fields, ", ") + " }"
+}
+
+func describeUnionFields(schema, root any) string {
+	resolved := followSchemaRef(schema, root)
+	if resolved == nil {
+		return ""
+	}
+	var variants []any
+	if a, ok := resolved["anyOf"].([]any); ok {
+		variants = a
+	} else if o, ok := resolved["oneOf"].([]any); ok {
+		variants = o
+	}
+	if len(variants) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(variants))
+	for _, v := range variants {
+		d := describeFields(v, root, 0)
+		if d == "" {
+			return ""
+		}
+		parts = append(parts, d)
+	}
+	return strings.Join(parts, " | ")
 }
 
 // RenderToolOutputType renders a tool's resolved return type for Codemode signatures.
@@ -163,189 +603,73 @@ func RenderToolOutputType(outSchema map[string]any) string {
 	if len(outSchema) == 0 {
 		return "string"
 	}
-	if isMCPResultSchema(outSchema) {
-		props, _ := outSchema["properties"].(map[string]any)
-		if sc, ok := props["structuredContent"]; ok && sc != nil {
-			return fmt.Sprintf("CallToolResult<%s>", SchemaToType(sc))
-		}
-		return "CallToolResult"
-	}
 	return SchemaToType(outSchema)
+}
+
+// DescribeToolOutput summarizes what `tools.<name>(args)` resolves to in one line, or returns ""
+// when the tool resolves to a plain string (matching pi-codemode v1.9.0 describeToolOutput).
+func DescribeToolOutput(name string, outSchema map[string]any) string {
+	typ := RenderToolOutputType(outSchema)
+	if typ == "string" {
+		return ""
+	}
+	if len(outSchema) > 0 {
+		fields := describeFields(outSchema, outSchema, 1)
+		if fields == "" {
+			fields = describeUnionFields(outSchema, outSchema)
+		}
+		if fields != "" {
+			return "`" + fields + "`"
+		}
+	}
+	if !strings.Contains(typ, "\n") {
+		return "`" + typ + "`"
+	}
+	return fmt.Sprintf("a value; `await api(%s)` shows its type", marshalJSONLiteral(name))
+}
+
+// DescribeScriptCall returns a declared tool's description augmented with its Codemode return value,
+// or "" when the tool resolves to plain text (matching extensions/codemode v1.9.0 describeScriptCall).
+func DescribeScriptCall(t agent.Tool) string {
+	out := DescribeToolOutput(t.Name, t.OutputSchema)
+	if out == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s\n\nCodemode: `tools.%s(args)` resolves to %s.", strings.TrimSpace(t.Description), ToIdentifier(t.Name), out)
 }
 
 // RenderToolSignature renders `name(args: T): Promise<R>;`.
 func RenderToolSignature(t agent.Tool) string {
 	input := "unknown"
 	if len(t.Parameters) > 0 {
-		input = SchemaToType(t.Parameters)
-		if len(input) > 16000 {
-			input = "unknown"
-		}
+		input = SchemaToTypeWithMax(t.Parameters, DefaultInputSchemaMaxChars)
 	}
 	return fmt.Sprintf("%s(args: %s): Promise<%s>;", ToIdentifier(t.Name), input, RenderToolOutputType(t.OutputSchema))
+}
+
+func toolDescriptionWithGuidelines(desc string, guidelines []string) string {
+	d := strings.TrimSpace(desc)
+	if len(guidelines) == 0 {
+		return d
+	}
+	var bullets []string
+	for _, g := range guidelines {
+		if tg := strings.TrimSpace(g); tg != "" {
+			bullets = append(bullets, "- "+tg)
+		}
+	}
+	if len(bullets) == 0 {
+		return d
+	}
+	if d == "" {
+		return strings.Join(bullets, "\n")
+	}
+	return d + "\n\n" + strings.Join(bullets, "\n")
 }
 
 // RenderToolSample renders a tool's description + TypeScript declaration block.
 func RenderToolSample(t agent.Tool) string {
 	decl := fmt.Sprintf("declare const tools: { %s };", RenderToolSignature(t))
-	desc := strings.TrimSpace(t.Description)
-	if len(t.PromptGuidelines) > 0 {
-		var bullets []string
-		for _, g := range t.PromptGuidelines {
-			if strings.TrimSpace(g) != "" {
-				bullets = append(bullets, "- "+strings.TrimSpace(g))
-			}
-		}
-		if len(bullets) > 0 {
-			desc += "\n\n" + strings.Join(bullets, "\n")
-		}
-	}
+	desc := toolDescriptionWithGuidelines(t.Description, t.PromptGuidelines)
 	return fmt.Sprintf("%s\n\ncodemode tool declaration:\n```ts\n%s\n```", desc, decl)
-}
-
-const descriptionIntro = "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n" +
-	"- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. Calls still running when the script ends are cancelled.\n" +
-	"- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`\n\n" +
-	"Globals:\n" +
-	"- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.\n" +
-	"- `store(key, value)` and `load(key)` keep JSON values across codemode calls.\n" +
-	"- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools."
-
-// BuildDescription builds the model-facing `codemode` tool description, budgeting inline tool declarations.
-func BuildDescription(listedTools []agent.Tool, inlineBudget int) string {
-	if inlineBudget <= 0 {
-		inlineBudget = DefaultInlineBudget
-	}
-	type catalogEntry struct {
-		name    string
-		section string
-		cost    int
-		isMCP   bool
-	}
-	type nsGroup struct {
-		ns      *agent.ToolNamespace
-		entries []catalogEntry
-	}
-
-	groupsByKey := map[string]*nsGroup{
-		"": {ns: nil},
-	}
-	for _, tl := range listedTools {
-		if tl.Name == ToolName || tl.Exposure == agent.ExposureDeferred || tl.Exposure == agent.ExposureModelOnly || tl.Exposure == agent.ExposureHidden {
-			continue
-		}
-		key := ""
-		if tl.Namespace != nil {
-			key = "ns:" + tl.Namespace.Name
-		}
-		grp, ok := groupsByKey[key]
-		if !ok {
-			grp = &nsGroup{ns: tl.Namespace}
-			groupsByKey[key] = grp
-		}
-		id := ToIdentifier(tl.Name)
-		heading := fmt.Sprintf("### `%s`", id)
-		if id != tl.Name {
-			heading = fmt.Sprintf("### `%s` (`%s`)", id, tl.Name)
-		}
-		sec := heading + "\n" + strings.TrimSpace(RenderToolSample(tl))
-		cost := int(math.Ceil(float64(len(sec)) / 4.0))
-		grp.entries = append(grp.entries, catalogEntry{
-			name:    tl.Name,
-			section: sec,
-			cost:    cost,
-			isMCP:   isMCPResultSchema(tl.OutputSchema),
-		})
-	}
-
-	var ordered []*nsGroup
-	for _, g := range groupsByKey {
-		ordered = append(ordered, g)
-	}
-	sort.Slice(ordered, func(i, j int) bool {
-		if ordered[i].ns == nil {
-			return true
-		}
-		if ordered[j].ns == nil {
-			return false
-		}
-		return ordered[i].ns.Name < ordered[j].ns.Name
-	})
-
-	// Round-robin budget allocation across namespaces (cheapest first per namespace)
-	queues := make([][]catalogEntry, len(ordered))
-	for i, g := range ordered {
-		q := append([]catalogEntry(nil), g.entries...)
-		sort.Slice(q, func(a, b int) bool { return q[a].cost < q[b].cost })
-		queues[i] = q
-	}
-	shown := make(map[string]bool)
-	remaining := inlineBudget
-	for {
-		progressed := false
-		for qi := range queues {
-			if len(queues[qi]) == 0 {
-				continue
-			}
-			next := queues[qi][0]
-			if next.cost > remaining {
-				queues[qi] = nil
-				continue
-			}
-			remaining -= next.cost
-			shown[next.name] = true
-			queues[qi] = queues[qi][1:]
-			progressed = true
-		}
-		if !progressed {
-			break
-		}
-	}
-
-	sections := []string{descriptionIntro}
-	needMCPPreamble := false
-	totalEntries := 0
-	for _, g := range ordered {
-		totalEntries += len(g.entries)
-		for _, e := range g.entries {
-			if shown[e.name] && e.isMCP {
-				needMCPPreamble = true
-			}
-		}
-	}
-	if needMCPPreamble {
-		sections = append(sections, "Shared MCP Types:\n```ts\n"+MCPTypeScriptPreamble+"\n```")
-	}
-	if totalEntries == 0 {
-		return strings.Join(sections, "\n\n")
-	}
-
-	toolSections := []string{"Nested tools:"}
-	for _, g := range ordered {
-		var visible []catalogEntry
-		for _, e := range g.entries {
-			if shown[e.name] {
-				visible = append(visible, e)
-			}
-		}
-		if g.ns != nil {
-			listing := ""
-			if len(visible) == 0 && len(g.entries) > 0 {
-				listing = " (tools not listed)"
-			} else if len(visible) < len(g.entries) {
-				listing = " (some tools not listed)"
-			}
-			desc := strings.TrimSpace(g.ns.Description)
-			hdr := fmt.Sprintf("## %s%s", g.ns.Name, listing)
-			if desc != "" {
-				hdr += "\n" + desc
-			}
-			toolSections = append(toolSections, hdr)
-		}
-		for _, e := range visible {
-			toolSections = append(toolSections, e.section)
-		}
-	}
-	sections = append(sections, strings.Join(toolSections, "\n\n"))
-	return strings.Join(sections, "\n\n")
 }

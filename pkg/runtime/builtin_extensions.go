@@ -67,18 +67,55 @@ func BuiltinCodemodeExtension(rt *SessionRuntime) extensions.InlineExtension {
 			GetListedTools: func() []agent.Tool {
 				rt.mu.Lock()
 				defer rt.mu.Unlock()
-				var listed []agent.Tool
-				for _, t := range rt.allTools {
-					if t.Name != codemode.ToolName {
-						listed = append(listed, t)
-					}
-				}
-				return listed
+				return rt.callableToolsLocked()
 			},
+			InlineBudget: rt.effectiveCodemodeBudget(),
 		})
 		pi.RegisterTool(extensions.ToolDefinition{
 			Tool:          cmTool,
 			DefaultActive: extensions.BoolPtr(false),
+		})
+		pi.OnBeforeAgentStart(func(_ extensions.Context, ev extensions.BeforeAgentStartEvent) (*extensions.BeforeAgentStartResult, error) {
+			if ev.SystemPromptOptions == nil {
+				return nil, nil
+			}
+			activeNames := pi.GetActiveTools()
+			activeSet := make(map[string]bool, len(activeNames))
+			for _, n := range activeNames {
+				activeSet[n] = true
+			}
+			if ev.SystemPromptOptions.CustomSections == nil {
+				ev.SystemPromptOptions.CustomSections = make(map[string]string)
+			}
+			if !activeSet[codemode.ToolName] {
+				delete(ev.SystemPromptOptions.CustomSections, codemode.ToolName)
+				return nil, nil
+			}
+
+			rt.mu.Lock()
+			allTools := slices.Clone(rt.allTools)
+			mode := rt.effectiveCodemodeMode()
+			budget := rt.effectiveCodemodeBudget()
+			rt.mu.Unlock()
+
+			if mode == "only" {
+				for _, t := range allTools {
+					exp := t.Exposure
+					if exp == "" {
+						exp = agent.ExposureDirect
+					}
+					if exp == agent.ExposureDirect && activeSet[t.Name] && !slices.Contains(ev.SystemPromptOptions.HiddenTools, t.Name) {
+						ev.SystemPromptOptions.HiddenTools = append(ev.SystemPromptOptions.HiddenTools, t.Name)
+					}
+				}
+			}
+
+			if sec := codemode.CreateCodemodeSection(allTools, activeSet, mode, budget); sec != "" {
+				ev.SystemPromptOptions.CustomSections[codemode.ToolName] = sec
+			} else {
+				delete(ev.SystemPromptOptions.CustomSections, codemode.ToolName)
+			}
+			return nil, nil
 		})
 		return nil
 	})
@@ -92,7 +129,6 @@ func BuiltinMCPExtension(initCtx context.Context, rt *SessionRuntime) extensions
 			mu         sync.Mutex
 			mgr        *mcp.Manager
 			entries    []mcp.ServerEntry
-			mcpTools   []agent.Tool
 			autoCM     bool
 			registered = make(map[string]bool)
 		)
@@ -120,7 +156,9 @@ func BuiltinMCPExtension(initCtx context.Context, rt *SessionRuntime) extensions
 				}
 				sort.Strings(dynNames)
 				for _, name := range dynNames {
-					alreadyInFile := slices.ContainsFunc(merged, func(e mcp.ServerEntry) bool { return e.Name == name })
+					alreadyInFile := slices.ContainsFunc(merged, func(e mcp.ServerEntry) bool {
+						return mcp.Namespace(e.Name) == mcp.Namespace(name)
+					})
 					if alreadyInFile {
 						continue
 					}
@@ -144,6 +182,7 @@ func BuiltinMCPExtension(initCtx context.Context, rt *SessionRuntime) extensions
 							Cwd:         regCfg.Cwd,
 							URL:         regCfg.URL,
 							Headers:     regCfg.Headers,
+							Protocol:    regCfg.Protocol,
 							Exposure:    exp,
 							Description: regCfg.Description,
 							Timeout:     regCfg.Timeout,
@@ -174,7 +213,6 @@ func BuiltinMCPExtension(initCtx context.Context, rt *SessionRuntime) extensions
 			connected, _ := newMgr.ConnectAll(cCtx)
 
 			mu.Lock()
-			mcpTools = connected
 			for _, t := range connected {
 				registered[t.Name] = true
 			}
@@ -203,26 +241,33 @@ func BuiltinMCPExtension(initCtx context.Context, rt *SessionRuntime) extensions
 			}
 			mu.Lock()
 			curEntries := slices.Clone(entries)
-			curTools := slices.Clone(mcpTools)
+			curMgr := mgr
 			mu.Unlock()
 
-			if sec := renderMCPServersSection(curEntries); sec != "" {
-				if ev.SystemPromptOptions.CustomSections == nil {
-					ev.SystemPromptOptions.CustomSections = make(map[string]string)
-				}
-				if _, exists := ev.SystemPromptOptions.CustomSections["mcp_servers"]; !exists {
-					ev.SystemPromptOptions.CustomSections["mcp_servers"] = sec
-				}
+			if ev.SystemPromptOptions.CustomSections == nil {
+				ev.SystemPromptOptions.CustomSections = make(map[string]string)
 			}
-			seenNS := make(map[string]bool)
-			for _, tl := range curTools {
-				if tl.Namespace != nil && tl.Namespace.Instructions != "" && !seenNS[tl.Namespace.Name] {
-					seenNS[tl.Namespace.Name] = true
-					rule := fmt.Sprintf("MCP server %s instructions: %s", tl.Namespace.Name, tl.Namespace.Instructions)
-					if !slices.Contains(ev.SystemPromptOptions.PromptGuidelines, rule) {
-						ev.SystemPromptOptions.PromptGuidelines = append(ev.SystemPromptOptions.PromptGuidelines, rule)
+
+			listedNS := make(map[string]bool)
+			if ev.SystemPromptOptions.CustomSections[codemode.ToolName] != "" {
+				for _, t := range pi.GetAllTools() {
+					if (t.Exposure == agent.ExposureCodemode || t.Exposure == agent.ExposureDeferred) && t.Namespace != "" {
+						listedNS[t.Namespace] = true
 					}
 				}
+			}
+
+			var pendingEntries []mcp.ServerEntry
+			for _, e := range curEntries {
+				if !listedNS[mcp.Namespace(e.Name)] {
+					pendingEntries = append(pendingEntries, e)
+				}
+			}
+
+			if sec := renderMCPServersSection(pendingEntries, curMgr); sec != "" {
+				ev.SystemPromptOptions.CustomSections["mcp_servers"] = sec
+			} else {
+				delete(ev.SystemPromptOptions.CustomSections, "mcp_servers")
 			}
 			return nil, nil
 		})
@@ -242,10 +287,16 @@ func BuiltinMCPExtension(initCtx context.Context, rt *SessionRuntime) extensions
 	})
 }
 
+const (
+	maxMCPServerDescriptionChars = 250
+	maxMCPServersSectionChars    = 4096
+)
+
 // renderMCPServersSection renders Pi's <mcp_servers> system prompt section for codemode/deferred servers
-// (matching @earendil-works/pi-coding-agent/extensions/mcp renderServersSection).
-func renderMCPServersSection(entries []mcp.ServerEntry) string {
+// not yet listed in <codemode> (matching @earendil-works/pi-coding-agent/extensions/mcp renderServersSection).
+func renderMCPServersSection(entries []mcp.ServerEntry, mgr *mcp.Manager) string {
 	type item struct {
+		name    string
 		ns      string
 		reach   string
 		summary string
@@ -282,8 +333,13 @@ func renderMCPServersSection(entries []mcp.ServerEntry) string {
 		} else {
 			hasTS = true
 		}
-		sum := strings.TrimSpace(strings.Split(e.Config.Description, "\n")[0])
+		var instr string
+		if mgr != nil {
+			instr = mgr.InstructionsFor(e.Name)
+		}
+		sum := mcp.ServerSummary(e.Config.Description, instr)
 		listed = append(listed, item{
+			name:    e.Name,
 			ns:      mcp.Namespace(e.Name),
 			reach:   reach,
 			summary: sum,
@@ -292,7 +348,7 @@ func renderMCPServersSection(entries []mcp.ServerEntry) string {
 	if len(listed) == 0 {
 		return ""
 	}
-	sort.Slice(listed, func(i, j int) bool { return listed[i].ns < listed[j].ns })
+	sort.Slice(listed, func(i, j int) bool { return listed[i].name < listed[j].name })
 
 	intro := "MCP servers whose tools are not declared to you."
 	if hasCM {
@@ -302,17 +358,66 @@ func renderMCPServersSection(entries []mcp.ServerEntry) string {
 		intro += " Load the tools of `tool_search` servers with `tool_search`."
 	}
 
-	lines := make([]string, 0, len(listed)+1)
+	heads := make([]string, len(listed))
+	for i, it := range listed {
+		heads[i] = fmt.Sprintf("- %s (%s)", it.ns, it.reach)
+	}
+	omittedLine := func(count int) string {
+		if count <= 0 {
+			return ""
+		}
+		suffix := "s"
+		if count == 1 {
+			suffix = ""
+		}
+		return fmt.Sprintf("- … %d more server%s; find their tools with api()", count, suffix)
+	}
+	sizeOf := func(kept int) int {
+		parts := make([]string, 0, kept+2)
+		parts = append(parts, intro)
+		parts = append(parts, heads[:kept]...)
+		if om := omittedLine(len(listed) - kept); om != "" {
+			parts = append(parts, om)
+		}
+		return len(strings.Join(parts, "\n"))
+	}
+	kept := len(listed)
+	for kept > 0 && sizeOf(kept) > maxMCPServersSectionChars {
+		kept--
+	}
+	perServer := 0
+	if kept > 0 {
+		perServer = (maxMCPServersSectionChars - sizeOf(kept)) / kept - 2
+		if perServer > maxMCPServerDescriptionChars {
+			perServer = maxMCPServerDescriptionChars
+		}
+		if perServer < 0 {
+			perServer = 0
+		}
+	}
+
+	lines := make([]string, 0, kept+2)
 	lines = append(lines, intro)
-	for _, it := range listed {
-		head := fmt.Sprintf("- %s (%s)", it.ns, it.reach)
-		if it.summary != "" {
-			if len(it.summary) > 250 {
-				it.summary = strings.TrimSpace(it.summary[:249]) + "…"
+	for i := 0; i < kept; i++ {
+		head := heads[i]
+		sum := listed[i].summary
+		if perServer > 0 && sum != "" {
+			runes := []rune(sum)
+			if len(runes) > perServer {
+				if perServer <= 1 {
+					sum = ""
+				} else {
+					sum = strings.TrimRight(string(runes[:perServer-1]), " \t") + "…"
+				}
 			}
-			head += ": " + it.summary
+			if sum != "" {
+				head += ": " + sum
+			}
 		}
 		lines = append(lines, head)
+	}
+	if om := omittedLine(len(listed) - kept); om != "" {
+		lines = append(lines, om)
 	}
 	return strings.Join(lines, "\n")
 }

@@ -848,8 +848,9 @@ func RunSandbox(parentCtx context.Context, cfg SandboxRunConfig) SandboxResult {
 		return nil
 	}
 
-	// Evaluate script wrapped as async function (sharing line 1 so stack line numbers match!)
-	wrappedCode := fmt.Sprintf("(async (tools, console) => {%s\n})", cfg.Code)
+	// Evaluate script wrapped as parameterless async function (sharing line 1 so stack line numbers match,
+	// and allowing scripts to declare `const tools = ...` or `const console = ...` without SyntaxError #11878).
+	wrappedCode := fmt.Sprintf("(async () => {%s\n})", cfg.Code)
 	scriptFnPtr, sErr := vm.eval(wrappedCode, "codemode.js")
 	if sErr != nil {
 		finalRes.Output = outputs

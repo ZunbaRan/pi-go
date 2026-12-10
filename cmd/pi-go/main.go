@@ -1,5 +1,5 @@
 // Command pi-go is a pure-Go (CGO_ENABLED=0) CLI compatible with
-// @earendil-works/pi-coding-agent v1.7.0 headless modes (`--mode rpc`,
+// @earendil-works/pi-coding-agent v1.9.0 headless modes (`--mode rpc`,
 // `--mode json`, and `-p` / `--mode text`).
 package main
 
@@ -23,7 +23,7 @@ import (
 
 // Version is the target upstream Pi release version.
 // Can be overridden via PI_GO_COMPAT_VERSION when testing hosts that pin an older version string.
-const Version = "1.7.2"
+const Version = "1.9.0"
 
 type cliArgs struct {
 	help                bool
@@ -228,7 +228,7 @@ func parseCLIArgs(args []string) (cliArgs, error) {
 }
 
 func printUsage() {
-	fmt.Println(`pi-go - Pure-Go AI coding agent harness (compatible with Pi 1.7.0)
+	fmt.Println(`pi-go - Pure-Go AI coding agent harness (compatible with Pi 1.9.0)
 
 Usage:
   pi-go [options] [--] [@files...] [messages...]
@@ -373,9 +373,14 @@ func run() int {
 		agentDir := runtime.ResolveAgentDir(parsed.agentDir, nil)
 		_ = reg.LoadModelsJSON(filepath.Join(agentDir, "models.json"))
 		pat := strings.ToLower(parsed.listModelsPattern)
-		for _, m := range reg.AllModels() {
+		models := reg.AllModels()
+		ai.SortModelsForList(models)
+		for _, m := range models {
 			full := m.Provider + "/" + m.ID
-			if pat == "" || strings.Contains(strings.ToLower(full), pat) || strings.Contains(strings.ToLower(m.Name), pat) {
+			if pat == "" ||
+				strings.Contains(strings.ToLower(full), pat) ||
+				strings.Contains(strings.ToLower(m.Name), pat) ||
+				strings.Contains(strings.ToLower(m.Label), pat) {
 				fmt.Printf("%-32s  ctx=%-7d  max=%-6d  reasoning=%v\n", full, m.ContextWindow, m.MaxTokens, m.Reasoning)
 			}
 		}

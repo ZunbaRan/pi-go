@@ -9,6 +9,7 @@ var overflowPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)prompt (?:is )?too long`),
 	regexp.MustCompile(`(?i)prompt exceeds max length`),
 	regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])request_too_large(?:$|[^a-z0-9_])`),
+	regexp.MustCompile(`(?i)decoded body exceeds \d+ bytes`),
 	regexp.MustCompile(`(?i)input is too long for requested model`),
 	regexp.MustCompile(`(?i)exceeds the context window`),
 	regexp.MustCompile(`(?i)exceeds (?:the )?(?:model'?s )?maximum context length`),
@@ -42,7 +43,7 @@ var nonOverflowPatterns = []*regexp.Regexp{
 }
 
 // IsContextOverflow reports whether an AssistantMessage indicates context window overflow
-// (matching pi-ai v1.7.0 isContextOverflow).
+// (matching pi-ai v1.9.0 isContextOverflow).
 func IsContextOverflow(msg Message, contextWindow int) bool {
 	if msg.StopReason == StopError && msg.ErrorMessage != "" {
 		isNonOverflow := false
@@ -72,28 +73,50 @@ func IsContextOverflow(msg Message, contextWindow int) bool {
 	return false
 }
 
+var nonRetryableLimitPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)GoUsageLimitError`),
+	regexp.MustCompile(`(?i)FreeUsageLimitError`),
+	regexp.MustCompile(`(?i)Monthly usage limit reached`),
+	regexp.MustCompile(`(?i)available balance`),
+	regexp.MustCompile(`(?i)insufficient_quota`),
+	regexp.MustCompile(`(?i)out of budget`),
+	regexp.MustCompile(`(?i)quota exceeded`),
+	regexp.MustCompile(`(?i)billing`),
+	regexp.MustCompile(`(?i)subscription_sharing_usage_limit_exceeded`),
+	regexp.MustCompile(`(?i)subscription_sharing_workplace_individual_usage_limit_exceeded`),
+	regexp.MustCompile(`(?i)"code"\s*:\s*"?1308(?:[^0-9]|$)`),
+	regexp.MustCompile(`(?i)reached (?:your monthly|today's) .*?(?:allowance|limit)`),
+	regexp.MustCompile(`(?i)Monthly Google AI Ultra allowance reached`),
+	regexp.MustCompile(`(?i)is not available on the Google AI Ultra plan`),
+}
+
 var retryablePatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)\b(?:408|429|500|502|503|504|520|522|524|525|529)\b`),
+	regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:408|429|500|502|503|504|520|522|524|525|529)(?:$|[^a-z0-9])`),
 	regexp.MustCompile(`(?i)rate[_ -]?limit`),
 	regexp.MustCompile(`(?i)too many requests`),
-	regexp.MustCompile(`(?i)request rate increased too quickly`),
+	regexp.MustCompile(`(?i)^throttling error:`),
+	regexp.MustCompile(`(?i)rate increased too quickly`),
 	regexp.MustCompile(`(?i)overloaded`),
-	regexp.MustCompile(`(?i)temporarily unavailable`),
-	regexp.MustCompile(`(?i)service unavailable`),
-	regexp.MustCompile(`(?i)server error`),
-	regexp.MustCompile(`(?i)internal error`),
-	regexp.MustCompile(`(?i)connection reset`),
-	regexp.MustCompile(`(?i)broken pipe`),
+	regexp.MustCompile(`(?i)server_busy|servers are currently busy|currently experiencing high demand|model is at capacity|admission ceiling`),
+	regexp.MustCompile(`(?i)temporarily.?unavailable`),
+	regexp.MustCompile(`(?i)service.?(?:is.?)?(?:temporarily.?)?unavailable`),
+	regexp.MustCompile(`(?i)server.?error`),
+	regexp.MustCompile(`(?i)internal.?error`),
+	regexp.MustCompile(`(?i)provider.?returned.?(?:an.?)?error`),
+	regexp.MustCompile(`(?i)"type"\s*:\s*"api_error"`),
+	regexp.MustCompile(`(?i)upstream.?request.?failed|upstream_stream_read_error|unable to forward upstream|stream was interrupted|http/?2 stream failed|upstream.?sse.?stream.?failed`),
+	regexp.MustCompile(`(?i)connection.?(?:reset|error|refused|lost|closed)|other side closed|broken pipe|socket hang up`),
 	regexp.MustCompile(`(?i)unexpected eof`),
-	regexp.MustCompile(`(?i)stream ended without finish_reason`),
-	regexp.MustCompile(`(?i)timeout|timed out`),
-	regexp.MustCompile(`(?i)network_error`),
+	regexp.MustCompile(`(?i)stream ended without finish_reason|ended without|stream ended before|stream disconnected before completion|cut short after the reply had begun|ended the response before it was complete|returned an empty response|stopped before completing the response`),
+	regexp.MustCompile(`(?i)provider finish_reason: error|provider stopped with: (?:error|malformed_response)`),
+	regexp.MustCompile(`(?i)timeout|timed? out`),
+	regexp.MustCompile(`(?i)network.?error`),
 }
 
 // IsRetryableError reports whether an assistant error message is transient and eligible
-// for session-level auto-retry (never retrying auth/401/402/context-overflow errors).
+// for session-level auto-retry (never retrying auth/401/402/quota/context-overflow errors).
 func IsRetryableError(msg Message, contextWindow int) bool {
-	if msg.StopReason != StopError {
+	if msg.StopReason != StopError || msg.ErrorMessage == "" {
 		return false
 	}
 	if IsContextOverflow(msg, contextWindow) {
@@ -104,6 +127,11 @@ func IsRetryableError(msg Message, contextWindow int) bool {
 		strings.Contains(low, "unauthorized") || strings.Contains(low, "invalid api key") ||
 		strings.Contains(low, "insufficient balance") || strings.Contains(low, "authentication") {
 		return false
+	}
+	for _, p := range nonRetryableLimitPatterns {
+		if p.MatchString(msg.ErrorMessage) {
+			return false
+		}
 	}
 	for _, p := range retryablePatterns {
 		if p.MatchString(msg.ErrorMessage) {

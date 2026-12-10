@@ -17,6 +17,7 @@ import (
 	"pi-go/pkg/ai"
 	"pi-go/pkg/ai/deepseek"
 	"pi-go/pkg/ai/openai"
+	"pi-go/pkg/codemode"
 	"pi-go/pkg/compaction"
 	"pi-go/pkg/extensions"
 	"pi-go/pkg/mcp"
@@ -342,6 +343,8 @@ type Options struct {
 	CustomTools               []agent.Tool
 	ExtraMCPEntries           []mcp.ServerEntry
 	AutoEnableCodemode        *bool
+	CodemodeMode              string // "on" (default) or "only"
+	CodemodeInlineBudget      *int   // defaults to 0 (outline + api() lookup)
 	AutoCompaction            *bool
 	CompactionSettings        *compaction.Settings
 	AutoRetry                 *bool
@@ -400,19 +403,23 @@ type SessionRuntime struct {
 	mcpMgr             *mcp.Manager
 	agent              *agent.Agent
 	unsubAgent         func()
-	compactionSettings compaction.Settings
-	retrySettings      RetrySettings
-	autoResizeImages   bool
+	compactionSettings   compaction.Settings
+	retrySettings        RetrySettings
+	autoResizeImages     bool
+	codemodeMode         string
+	codemodeInlineBudget int
+	diagnostics          []skills.Diagnostic
 
-	allTools            []agent.Tool
-	toolSources         map[string]skills.SourceInfo
-	activeToolNames     map[string]bool
-	activatedOnReg      map[string]bool
-	promptOpts          SystemPromptOptions
-	pendingCustomMsgs   []ai.Message
-	pendingNextTurnMsgs []ai.Message
-	shutdownHandler     func()
-	turnCounter         int
+	allTools             []agent.Tool
+	toolSources          map[string]skills.SourceInfo
+	activeToolNames      map[string]bool
+	activatedOnReg       map[string]bool
+	promptOpts           SystemPromptOptions
+	pendingCustomMsgs    []ai.Message
+	pendingNextTurnMsgs  []ai.Message
+	shutdownHandler      func()
+	turnCounter          int
+	promptPreflightCount int
 
 	isRunning      bool
 	isCompacting   bool
@@ -445,6 +452,7 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 	agentDir := ResolveAgentDir(opts.AgentDir, opts.Env)
 
 	var reg *ai.Registry
+	var loadDiags []skills.Diagnostic
 	if opts.Registry != nil {
 		reg = opts.Registry.Clone()
 		if agentDir != "" && reg.AuthStorage() == nil {
@@ -455,8 +463,13 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 	} else {
 		reg = DefaultRegistry()
 		if agentDir != "" {
-			if err := reg.LoadModelsJSON(filepath.Join(agentDir, "models.json")); err != nil {
-				return nil, err
+			modelsPath := filepath.Join(agentDir, "models.json")
+			if err := reg.LoadModelsJSON(modelsPath); err != nil {
+				loadDiags = append(loadDiags, skills.Diagnostic{
+					Type:    "warning",
+					Message: err.Error(),
+					Path:    modelsPath,
+				})
 			}
 			if authStore, authErr := ai.LoadAuthStorage(filepath.Join(agentDir, "auth.json")); authErr == nil {
 				reg.SetAuthStorage(authStore)
@@ -504,19 +517,34 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		autoResize = *opts.AutoResizeImages
 	}
 
+	cmMode := userSettings.CodemodeMode
+	if opts.CodemodeMode == "only" || opts.CodemodeMode == "on" {
+		cmMode = opts.CodemodeMode
+	}
+	if cmMode != "only" {
+		cmMode = "on"
+	}
+	cmBudget := userSettings.CodemodeInlineBudget
+	if opts.CodemodeInlineBudget != nil && *opts.CodemodeInlineBudget >= 0 {
+		cmBudget = *opts.CodemodeInlineBudget
+	}
+
 	rt := &SessionRuntime{
-		opts:               opts,
-		cwd:                cwd,
-		agentDir:           agentDir,
-		registry:           reg,
-		sessionMgr:         sessMgr,
-		compactionSettings: compSettings,
-		retrySettings:      retSettings,
-		autoResizeImages:   autoResize,
-		toolSources:        make(map[string]skills.SourceInfo),
-		activeToolNames:    make(map[string]bool),
-		activatedOnReg:     make(map[string]bool),
-		subscribers:        make(map[int]func(SessionEvent)),
+		opts:                 opts,
+		cwd:                  cwd,
+		agentDir:             agentDir,
+		registry:             reg,
+		sessionMgr:           sessMgr,
+		compactionSettings:   compSettings,
+		retrySettings:        retSettings,
+		autoResizeImages:     autoResize,
+		codemodeMode:         cmMode,
+		codemodeInlineBudget: cmBudget,
+		diagnostics:          loadDiags,
+		toolSources:          make(map[string]skills.SourceInfo),
+		activeToolNames:      make(map[string]bool),
+		activatedOnReg:       make(map[string]bool),
+		subscribers:          make(map[int]func(SessionEvent)),
 	}
 	rt.opts.Env = env
 
@@ -727,7 +755,7 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		},
 		MakeToolCallCtx: func(parentCallID string, current agent.AgentContext, curModel ai.Model, curThinking ai.ThinkingLevel) *agent.ToolCallContext {
 			rt.mu.Lock()
-			callable := slices.Clone(rt.allTools)
+			callable := rt.callableToolsLocked()
 			sessID := rt.sessionMgr.SessionID()
 			sessFile := rt.sessionMgr.SessionFile()
 			rt.mu.Unlock()
@@ -949,16 +977,20 @@ func (rt *SessionRuntime) lookupModelFlexible(explicitProvider, rawSpec string) 
 				return m, true
 			}
 		}
-		// 3. Case-insensitive / substring fallback within explicitProvider
+		// 3. Case-insensitive / fuzzy fallback within explicitProvider (respecting Model.Label and Model.Rank)
+		var provModels []ai.Model
 		for _, m := range rt.registry.AllModels() {
-			if strings.EqualFold(m.Provider, explicitProvider) && strings.EqualFold(m.ID, rawSpec) {
+			if strings.EqualFold(m.Provider, explicitProvider) {
+				provModels = append(provModels, m)
+			}
+		}
+		for _, m := range provModels {
+			if strings.EqualFold(m.ID, rawSpec) {
 				return m, true
 			}
 		}
-		for _, m := range rt.registry.AllModels() {
-			if strings.EqualFold(m.Provider, explicitProvider) && strings.Contains(strings.ToLower(m.ID), strings.ToLower(rawSpec)) {
-				return m, true
-			}
+		if m, ok := ai.BestFuzzyModelMatch(ai.FuzzyMatchModels(rawSpec, provModels)); ok {
+			return m, true
 		}
 		return ai.Model{}, false
 	}
@@ -981,16 +1013,15 @@ func (rt *SessionRuntime) lookupModelFlexible(explicitProvider, rawSpec string) 
 	if m, ok := rt.registry.ResolveModel("", rawSpec); ok {
 		return m, true
 	}
-	// 3. Case-insensitive / substring fallback across all providers
-	for _, m := range rt.registry.AllModels() {
+	// 3. Case-insensitive / fuzzy fallback across all providers (respecting Model.Label and Model.Rank)
+	allModels := rt.registry.AllModels()
+	for _, m := range allModels {
 		if strings.EqualFold(m.ID, rawSpec) || strings.EqualFold(m.Provider+"/"+m.ID, rawSpec) {
 			return m, true
 		}
 	}
-	for _, m := range rt.registry.AllModels() {
-		if strings.Contains(strings.ToLower(m.ID), strings.ToLower(rawSpec)) {
-			return m, true
-		}
+	if m, ok := ai.BestFuzzyModelMatch(ai.FuzzyMatchModels(rawSpec, allModels)); ok {
+		return m, true
 	}
 	return ai.Model{}, false
 }
@@ -1206,12 +1237,59 @@ func (rt *SessionRuntime) assembleToolsLocked() {
 	rt.activeToolNames = active
 }
 
-func (rt *SessionRuntime) computeActiveToolsLocked() []agent.Tool {
+func (rt *SessionRuntime) effectiveCodemodeMode() string {
+	if rt.codemodeMode == "only" {
+		return "only"
+	}
+	return "on"
+}
+
+func (rt *SessionRuntime) effectiveCodemodeBudget() int {
+	if rt.codemodeInlineBudget > 0 {
+		return rt.codemodeInlineBudget
+	}
+	return 0
+}
+
+func (rt *SessionRuntime) callableToolsLocked() []agent.Tool {
 	var out []agent.Tool
 	for _, tl := range rt.allTools {
-		if rt.activeToolNames[tl.Name] {
-			out = append(out, tl)
+		if tl.Name == codemode.ToolName || tl.Exposure == agent.ExposureModelOnly || tl.Exposure == agent.ExposureHidden {
+			continue
 		}
+		exp := tl.Exposure
+		if exp == "" {
+			exp = agent.ExposureDirect
+		}
+		if exp == agent.ExposureDirect && !rt.activeToolNames[tl.Name] {
+			continue
+		}
+		out = append(out, tl)
+	}
+	return out
+}
+
+func (rt *SessionRuntime) computeActiveToolsLocked() []agent.Tool {
+	cmActive := rt.activeToolNames[codemode.ToolName]
+	cmMode := rt.effectiveCodemodeMode()
+	var out []agent.Tool
+	for _, tl := range rt.allTools {
+		if !rt.activeToolNames[tl.Name] {
+			continue
+		}
+		exp := tl.Exposure
+		if exp == "" {
+			exp = agent.ExposureDirect
+		}
+		if cmActive && cmMode == "only" && exp == agent.ExposureDirect {
+			continue
+		}
+		if cmActive && cmMode == "on" && tl.Name != codemode.ToolName && exp != agent.ExposureModelOnly {
+			if desc := codemode.DescribeScriptCall(tl); desc != "" {
+				tl.Description = desc
+			}
+		}
+		out = append(out, tl)
 	}
 	return out
 }
@@ -1426,6 +1504,23 @@ func (rt *SessionRuntime) SessionManager() *session.Manager { return rt.sessionM
 // Registry returns the underlying *ai.Registry.
 func (rt *SessionRuntime) Registry() *ai.Registry { return rt.registry }
 
+// Diagnostics returns startup and resource-loading diagnostics (including non-fatal models.json warnings).
+func (rt *SessionRuntime) Diagnostics() []skills.Diagnostic {
+	rt.mu.Lock()
+	out := slices.Clone(rt.diagnostics)
+	rt.mu.Unlock()
+	if rt.resourceLoader != nil {
+		out = append(out, rt.resourceLoader.Diagnostics()...)
+	}
+	return out
+}
+
+func (rt *SessionRuntime) isPromptPreflight() bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.promptPreflightCount > 0
+}
+
 // IsStreaming reports whether a run (including auto-retry or overflow recovery) is active.
 func (rt *SessionRuntime) IsStreaming() bool {
 	rt.mu.Lock()
@@ -1490,6 +1585,20 @@ func (rt *SessionRuntime) Prompt(ctx context.Context, text string, opts PromptOp
 	}
 
 	// 2. Input event hooks (transform or handle short-circuit)
+	rt.mu.Lock()
+	rt.promptPreflightCount++
+	rt.mu.Unlock()
+	preflightDone := false
+	finishPreflight := func() {
+		if !preflightDone {
+			preflightDone = true
+			rt.mu.Lock()
+			rt.promptPreflightCount--
+			rt.mu.Unlock()
+		}
+	}
+	defer finishPreflight()
+
 	curText := text
 	curImages := opts.Images
 	if rt.extRunner != nil {
@@ -1500,6 +1609,7 @@ func (rt *SessionRuntime) Prompt(ctx context.Context, text string, opts PromptOp
 			StreamingBehavior: opts.StreamingBehavior,
 		})
 		if inRes.Action == "handled" {
+			finishPreflight()
 			if opts.OnPreflight != nil {
 				opts.OnPreflight(DispositionHandled)
 			}
@@ -1515,6 +1625,10 @@ func (rt *SessionRuntime) Prompt(ctx context.Context, text string, opts PromptOp
 	}
 
 	rt.mu.Lock()
+	if !preflightDone {
+		preflightDone = true
+		rt.promptPreflightCount--
+	}
 	if rt.isCompacting {
 		rt.mu.Unlock()
 		return "", errors.New("Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.")
@@ -2434,13 +2548,55 @@ func (rt *SessionRuntime) GetState() StateSnapshot {
 	}
 }
 
-// GetSessionStats computes message and token/cost statistics across the active transcript.
+// GetSessionStats computes message and token/cost statistics across all session entries
+// (including usage entries, compaction/branch_summary usage, toolResult usage, and assistant usage,
+// matching @earendil-works/pi-coding-agent v1.9.0 AgentSession.getSessionStats).
 func (rt *SessionRuntime) GetSessionStats() SessionStats {
-	msgs := rt.agent.Messages()
 	var stats SessionStats
 	stats.SessionFile = rt.sessionMgr.SessionFile()
 	stats.SessionID = rt.sessionMgr.SessionID()
-	for _, m := range msgs {
+
+	addUsage := func(u *ai.Usage) {
+		if u == nil {
+			return
+		}
+		stats.Tokens.Input += u.Input
+		stats.Tokens.Output += u.Output
+		stats.Tokens.CacheRead += u.CacheRead
+		stats.Tokens.CacheWrite += u.CacheWrite
+		stats.Tokens.Total += compaction.CalculateContextTokens(*u)
+		stats.Cost += u.Cost.Total
+	}
+
+	entries := rt.sessionMgr.Entries()
+	if len(entries) > 0 {
+		for _, e := range entries {
+			switch e.Type {
+			case session.EntryTypeUsage, session.EntryTypeCompaction, session.EntryTypeBranchSummary:
+				addUsage(e.Usage)
+			case session.EntryTypeMessage:
+				if e.Message == nil || e.Message.Role == ai.RoleSystem {
+					continue
+				}
+				m := e.Message
+				stats.TotalMessages++
+				switch m.Role {
+				case ai.RoleUser:
+					stats.UserMessages++
+				case ai.RoleAssistant:
+					stats.AssistantMessages++
+					stats.ToolCalls += len(m.ToolCalls())
+					addUsage(m.Usage)
+				case ai.RoleToolResult:
+					stats.ToolResults++
+					addUsage(m.Usage)
+				}
+			}
+		}
+		return stats
+	}
+
+	for _, m := range rt.agent.Messages() {
 		if m.Role == ai.RoleSystem {
 			continue
 		}
@@ -2451,16 +2607,10 @@ func (rt *SessionRuntime) GetSessionStats() SessionStats {
 		case ai.RoleAssistant:
 			stats.AssistantMessages++
 			stats.ToolCalls += len(m.ToolCalls())
-			if m.Usage != nil {
-				stats.Tokens.Input += m.Usage.Input
-				stats.Tokens.Output += m.Usage.Output
-				stats.Tokens.CacheRead += m.Usage.CacheRead
-				stats.Tokens.CacheWrite += m.Usage.CacheWrite
-				stats.Tokens.Total += compaction.CalculateContextTokens(*m.Usage)
-				stats.Cost += m.Usage.Cost.Total
-			}
+			addUsage(m.Usage)
 		case ai.RoleToolResult:
 			stats.ToolResults++
+			addUsage(m.Usage)
 		}
 	}
 	return stats

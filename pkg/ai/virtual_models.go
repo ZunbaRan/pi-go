@@ -60,11 +60,13 @@ type VirtualModelStateData struct {
 }
 
 // VirtualModelDefinition registers a dynamic router catalog entry under Provider
-// (matching Pi 1.7 VirtualModelDefinition).
+// (matching Pi 1.9 VirtualModelDefinition).
 type VirtualModelDefinition struct {
 	Provider       string
 	ID             string
 	Name           string
+	Label          string
+	Rank           int
 	ThinkingLevels []ThinkingLevel
 	Reasoning      bool
 	Input          []string
@@ -95,6 +97,8 @@ func (d VirtualModelDefinition) ToCatalogModel() Model {
 	return Model{
 		ID:            d.ID,
 		Name:          name,
+		Label:         d.Label,
+		Rank:          d.Rank,
 		API:           VirtualModelAPI,
 		Provider:      d.Provider,
 		Reasoning:     reasoning,

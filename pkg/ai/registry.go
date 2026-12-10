@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -70,12 +72,25 @@ func ResolveConfigValue(raw string, env map[string]string) string {
 		return ""
 	}
 	if strings.HasPrefix(raw, "!") && len(raw) > 1 {
-		cmd := exec.Command("sh", "-c", raw[1:])
-		if len(env) > 0 {
-			cmd.Env = os.Environ()
-			for k, v := range env {
-				cmd.Env = append(cmd.Env, k+"="+v)
+		command := raw[1:]
+		var cmd *exec.Cmd
+		extraEnv := make([]string, 0, len(env)+1)
+		for k, v := range env {
+			extraEnv = append(extraEnv, k+"="+v)
+		}
+		if runtime.GOOS == "windows" {
+			if bashPath, err := exec.LookPath("bash.exe"); err == nil && !strings.Contains(strings.ToLower(bashPath), `\windowsapps\`) {
+				const runner = `: "${PI_BASH_COMMAND?pi: the command was not passed in PI_BASH_COMMAND}"; eval -- "unset PI_BASH_COMMAND; $PI_BASH_COMMAND"`
+				cmd = exec.Command(bashPath, "-c", runner)
+				extraEnv = append(extraEnv, "PI_BASH_COMMAND="+command)
+			} else {
+				cmd = exec.Command("cmd.exe", "/d", "/s", "/c", command)
 			}
+		} else {
+			cmd = exec.Command("sh", "-c", command)
+		}
+		if len(extraEnv) > 0 {
+			cmd.Env = append(os.Environ(), extraEnv...)
 		}
 		out, err := cmd.Output()
 		if err == nil {
@@ -646,8 +661,86 @@ func StripJSONComments(input []byte) []byte {
 	return []byte(out.String())
 }
 
+var datedModelSuffixRe = regexp.MustCompile(`-\d{8}$`)
+
+func isModelAlias(id string) bool {
+	return strings.HasSuffix(id, "-latest") || !datedModelSuffixRe.MatchString(id)
+}
+
+// FuzzyMatchModels filters models matching query against ID, Name, or Label (case-insensitive).
+func FuzzyMatchModels(query string, models []Model) []Model {
+	low := strings.ToLower(strings.TrimSpace(query))
+	if low == "" {
+		return nil
+	}
+	var out []Model
+	for _, m := range models {
+		if strings.Contains(strings.ToLower(m.ID), low) ||
+			strings.Contains(strings.ToLower(m.Name), low) ||
+			(m.Label != "" && strings.Contains(strings.ToLower(m.Label), low)) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// BestFuzzyModelMatch selects the highest-priority model from fuzzy matches:
+// 1. Lowest Rank (default 0)
+// 2. Non-dated aliases (or -latest) over dated snapshots (-YYYYMMDD)
+// 3. Lexicographically latest ID (descending)
+func BestFuzzyModelMatch(matches []Model) (Model, bool) {
+	if len(matches) == 0 {
+		return Model{}, false
+	}
+	lowestRank := matches[0].Rank
+	for _, m := range matches[1:] {
+		if m.Rank < lowestRank {
+			lowestRank = m.Rank
+		}
+	}
+	ranked := make([]Model, 0, len(matches))
+	for _, m := range matches {
+		if m.Rank == lowestRank {
+			ranked = append(ranked, m)
+		}
+	}
+	aliases := make([]Model, 0, len(ranked))
+	for _, m := range ranked {
+		if isModelAlias(m.ID) {
+			aliases = append(aliases, m)
+		}
+	}
+	pool := ranked
+	if len(aliases) > 0 {
+		pool = aliases
+	}
+	best := pool[0]
+	for _, m := range pool[1:] {
+		if m.ID > best.ID {
+			best = m
+		}
+	}
+	return best, true
+}
+
+// SortModelsForList sorts models by provider ascending, then Rank ascending, then ID ascending
+// (matching pi-coding-agent v1.9.0 --list-models).
+func SortModelsForList(models []Model) {
+	sort.SliceStable(models, func(i, j int) bool {
+		if models[i].Provider != models[j].Provider {
+			return models[i].Provider < models[j].Provider
+		}
+		if models[i].Rank != models[j].Rank {
+			return models[i].Rank < models[j].Rank
+		}
+		return models[i].ID < models[j].ID
+	})
+}
+
 type modelOverrideJSON struct {
 	Name             string            `json:"name"`
+	Label            *string           `json:"label"`
+	Rank             *int              `json:"rank"`
 	Reasoning        *bool             `json:"reasoning"`
 	ThinkingLevelMap map[string]any    `json:"thinkingLevelMap"`
 	Input            []string          `json:"input"`
@@ -672,6 +765,8 @@ type modelsJSONFile struct {
 		Models         []struct {
 			ID               string            `json:"id"`
 			Name             string            `json:"name"`
+			Label            string            `json:"label"`
+			Rank             *int              `json:"rank"`
 			API              string            `json:"api"`
 			BaseURL          string            `json:"baseUrl"`
 			Reasoning        bool              `json:"reasoning"`
@@ -703,6 +798,12 @@ func mergeThinkingMap(base, override map[string]any) map[string]any {
 func applyModelOverride(m Model, ov modelOverrideJSON) Model {
 	if ov.Name != "" {
 		m.Name = ov.Name
+	}
+	if ov.Label != nil {
+		m.Label = *ov.Label
+	}
+	if ov.Rank != nil {
+		m.Rank = *ov.Rank
 	}
 	if ov.Reasoning != nil {
 		m.Reasoning = *ov.Reasoning
@@ -833,9 +934,22 @@ func (r *Registry) LoadModelsJSON(path string) error {
 				}
 				tMap := mergeThinkingMap(baseMap, cm.ThinkingLevelMap)
 
+				label := cm.Label
+				if label == "" && hasPrev {
+					label = prev.Label
+				}
+				rank := 0
+				if cm.Rank != nil {
+					rank = *cm.Rank
+				} else if hasPrev {
+					rank = prev.Rank
+				}
+
 				built := Model{
 					ID:               cm.ID,
 					Name:             cm.Name,
+					Label:            label,
+					Rank:             rank,
 					API:              mAPI,
 					Provider:         id,
 					BaseURL:          mBase,

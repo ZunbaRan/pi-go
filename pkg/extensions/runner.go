@@ -22,6 +22,7 @@ type CoreActions struct {
 	SendMessage      func(msg CustomMessage, opts *SendMessageOptions)
 	SendUserMessage  func(content any, opts *SendUserMessageOptions)
 	AppendEntry      func(customType string, data any)
+	AppendUsage      func(record UsageRecord)
 	SetSessionName   func(name string)
 	GetSessionName   func() string
 	SetLabel         func(entryID, label string)
@@ -1412,6 +1413,15 @@ func (a *extAPI) AppendEntry(customType string, data any) {
 	a.runner.mu.RUnlock()
 	if fn != nil {
 		fn(customType, data)
+	}
+}
+
+func (a *extAPI) AppendUsage(record UsageRecord) {
+	a.runner.mu.RLock()
+	fn := a.runner.core.AppendUsage
+	a.runner.mu.RUnlock()
+	if fn != nil {
+		fn(record)
 	}
 }
 

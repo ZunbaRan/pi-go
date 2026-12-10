@@ -109,11 +109,21 @@ type ToolInfo struct {
 	Name             string             `json:"name"`
 	Description      string             `json:"description"`
 	Parameters       map[string]any     `json:"parameters"`
+	OutputSchema     map[string]any     `json:"outputSchema,omitempty"`
 	Namespace        string             `json:"namespace,omitempty"`
 	Exposure         agent.ToolExposure `json:"exposure,omitempty"`
 	PromptSnippet    string             `json:"promptSnippet,omitempty"`
 	PromptGuidelines []string           `json:"promptGuidelines,omitempty"`
 	SourceInfo       skills.SourceInfo  `json:"sourceInfo"`
+}
+
+// UsageRecord records out-of-turn model usage persisted via pi.AppendUsage().
+type UsageRecord struct {
+	Kind     string   `json:"kind"`
+	Provider string   `json:"provider"`
+	Model    string   `json:"model"`
+	Usage    ai.Usage `json:"usage"`
+	Note     string   `json:"note,omitempty"`
 }
 
 // ContextUsage summarizes current prompt token utilization for ctx.GetContextUsage().
@@ -245,6 +255,7 @@ type FlagDefinition struct {
 
 // MCPServerRegistration allows an extension to dynamically register an MCP server config.
 type MCPServerRegistration struct {
+	Protocol    string
 	Command     string
 	Args        []string
 	Env         map[string]string
@@ -553,6 +564,7 @@ type API interface {
 	SendMessage(msg CustomMessage, opts *SendMessageOptions)
 	SendUserMessage(content any, opts *SendUserMessageOptions)
 	AppendEntry(customType string, data any)
+	AppendUsage(record UsageRecord)
 	SetSessionName(name string)
 	GetSessionName() string
 	SetLabel(entryID, label string)

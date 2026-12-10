@@ -1,7 +1,7 @@
 // Package mcp implements Pi's MCP server configuration, connection manager,
 // tool adaptation (direct / codemode / deferred), >20KB middle truncation,
 // resource tools, and zero-copy InMemory Server embedding
-// (matching @earendil-works/pi-coding-agent/extensions/mcp v1.7.0).
+// (matching @earendil-works/pi-coding-agent/extensions/mcp v1.9.0).
 package mcp
 
 import (
@@ -16,6 +16,7 @@ import (
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"pi-go/pkg/agent"
+	"pi-go/pkg/ai"
 )
 
 const (
@@ -30,6 +31,7 @@ const (
 // ServerConfig describes one server entry in mcp.json or registered programmatically.
 type ServerConfig struct {
 	Type         string                        `json:"type,omitempty"` // "stdio", "http", "streamable-http", "in-memory"
+	Protocol     string                        `json:"protocol,omitempty"` // "auto" or "2026-07-28"
 	Command      string                        `json:"command,omitempty"`
 	Args         []string                      `json:"args,omitempty"`
 	Env          map[string]string             `json:"env,omitempty"`
@@ -107,8 +109,9 @@ type LoadedConfig struct {
 }
 
 type rawMCPFile struct {
-	AutoEnableCodemode *bool                       `json:"autoEnableCodemode"`
-	MCPServers         map[string]json.RawMessage  `json:"mcpServers"`
+	Schema             string                     `json:"$schema,omitempty"`
+	AutoEnableCodemode *bool                      `json:"autoEnableCodemode"`
+	MCPServers         map[string]json.RawMessage `json:"mcpServers"`
 }
 
 // LoadConfig reads global <agentDir>/mcp.json and (when projectTrusted) <cwd>/.pi/mcp.json.
@@ -125,7 +128,7 @@ func LoadConfig(agentDir, cwd string, projectTrusted bool) LoadedConfig {
 			return
 		}
 		var parsed rawMCPFile
-		if err := json.Unmarshal(data, &parsed); err != nil {
+		if err := json.Unmarshal(ai.StripJSONComments(data), &parsed); err != nil {
 			out.Errors = append(out.Errors, fmt.Sprintf("%s: %v", path, err))
 			return
 		}
@@ -158,6 +161,22 @@ func LoadConfig(agentDir, cwd string, projectTrusted bool) LoadedConfig {
 					byName[name] = prev
 					continue
 				}
+			}
+			if sc.Protocol != "" && sc.Protocol != "auto" && sc.Protocol != "2026-07-28" {
+				out.Errors = append(out.Errors, fmt.Sprintf("%s server %q: unsupported protocol %q (expected \"auto\" or \"2026-07-28\")", path, name, sc.Protocol))
+				continue
+			}
+			// Names that differ only in `-` and `_` share a namespace.
+			nsConflict := ""
+			for other := range byName {
+				if other != name && Namespace(other) == Namespace(name) {
+					nsConflict = other
+					break
+				}
+			}
+			if nsConflict != "" {
+				out.Errors = append(out.Errors, fmt.Sprintf("%s server %q conflicts with %q", path, name, nsConflict))
+				continue
 			}
 			if _, exists := byName[name]; !exists {
 				order = append(order, name)

@@ -1,6 +1,6 @@
 // Package codemode implements Pi's QuickJS-WASI JavaScript tool-orchestration
 // sandbox in pure Go (CGO_ENABLED=0) via wazero + embedded quickjs.wasm
-// (matching @earendil-works/pi-codemode and extensions/codemode v1.7.0).
+// (matching @earendil-works/pi-codemode and extensions/codemode v1.9.0).
 package codemode
 
 import (
@@ -23,7 +23,7 @@ const (
 	DefaultMemoryLimitBytes = 256 * 1024 * 1024 // 256 MiB
 	MaxQuickJSStackSize     = 512 * 1024        // 512 KiB
 	DefaultMaxOutputTokens  = 10_000
-	DefaultInlineBudget     = 3_000
+	DefaultInlineBudget     = 0
 	ToolName                = "codemode"
 	StoreEntryType          = "codemode-store"
 )

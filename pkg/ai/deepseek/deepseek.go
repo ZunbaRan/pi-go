@@ -1,5 +1,5 @@
 // Package deepseek registers the first-party DeepSeek provider plugin on top of
-// the OpenAI-compatible Chat Completions driver (matching Pi 1.7.0 + Agent Lite).
+// the OpenAI-compatible Chat Completions driver (matching Pi 1.9.0 + Agent Lite).
 package deepseek
 
 import (
@@ -29,7 +29,7 @@ func deepseekCompat(midConvoSys bool) *ai.Compat {
 }
 
 // BuiltinModels returns DeepSeek's built-in model catalog, covering both upstream
-// Pi 1.7.0 IDs (deepseek-flash, deepseek-v4-pro), Agent Lite's alias (deepseek-v4-flash),
+// Pi 1.9.0 IDs (deepseek-flash, deepseek-v4-pro), Agent Lite's alias (deepseek-v4-flash),
 // and standard DeepSeek API IDs (deepseek-chat, deepseek-reasoner).
 func BuiltinModels() []ai.Model {
 	flashThinkingMap := map[string]any{
@@ -60,7 +60,7 @@ func BuiltinModels() []ai.Model {
 			Cost:             ai.ModelCost{Input: 0.3, Output: 1.2, CacheRead: 0.006, CacheWrite: 0},
 			ContextWindow:    1_000_000,
 			MaxTokens:        384_000,
-			Compat:           deepseekCompat(false),
+			Compat:           deepseekCompat(true),
 		},
 		{
 			ID:               "deepseek-v4-flash",
@@ -74,7 +74,7 @@ func BuiltinModels() []ai.Model {
 			Cost:             ai.ModelCost{Input: 0.3, Output: 1.2, CacheRead: 0.006, CacheWrite: 0},
 			ContextWindow:    1_000_000,
 			MaxTokens:        384_000,
-			Compat:           deepseekCompat(false),
+			Compat:           deepseekCompat(true),
 		},
 		{
 			ID:               "deepseek-v4-pro",
@@ -88,7 +88,7 @@ func BuiltinModels() []ai.Model {
 			Cost:             ai.ModelCost{Input: 1.32, Output: 3.96, CacheRead: 0.044, CacheWrite: 0},
 			ContextWindow:    1_000_000,
 			MaxTokens:        384_000,
-			Compat:           deepseekCompat(true),
+			Compat:           deepseekCompat(false),
 		},
 		{
 			ID:            "deepseek-chat",

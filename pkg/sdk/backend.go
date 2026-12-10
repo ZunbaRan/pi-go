@@ -84,9 +84,11 @@ type Config struct {
 	// InMemoryMCPServers binds in-process *mcp.Server instances directly over memory pipes!
 	InMemoryMCPServers map[string]*gomcp.Server
 	// ExtraMCPEntries allows full per-server exposure ("direct", "codemode", "deferred") customization.
-	ExtraMCPEntries    []mcp.ServerEntry
-	AutoEnableCodemode *bool
-	StreamFn           ai.StreamFn
+	ExtraMCPEntries      []mcp.ServerEntry
+	AutoEnableCodemode   *bool
+	CodemodeMode         string // "on" (default) or "only"
+	CodemodeInlineBudget *int
+	StreamFn             ai.StreamFn
 	Registry           *ai.Registry
 	BeforeStart        func() error
 	// TrimToolPrefix optionally strips a namespace prefix (e.g. "mcp__lite__") on ToolStart/ToolEnd events.
@@ -178,9 +180,11 @@ func (b *Backend) startLocked(ctx context.Context) error {
 		Extensions:          b.cfg.Extensions,
 		AutoResizeImages:    b.cfg.AutoResizeImages,
 		CustomTools:         b.cfg.CustomTools,
-		ExtraMCPEntries:     extraMCP,
-		AutoEnableCodemode:  b.cfg.AutoEnableCodemode,
-		StreamFn:            b.cfg.StreamFn,
+		ExtraMCPEntries:      extraMCP,
+		AutoEnableCodemode:   b.cfg.AutoEnableCodemode,
+		CodemodeMode:         b.cfg.CodemodeMode,
+		CodemodeInlineBudget: b.cfg.CodemodeInlineBudget,
+		StreamFn:             b.cfg.StreamFn,
 		Registry:            b.cfg.Registry,
 		Env:                 envCopy,
 	}

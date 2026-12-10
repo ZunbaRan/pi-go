@@ -1,5 +1,5 @@
 // Package session implements Pi's v3 append-only JSONL session tree manager
-// (matching @earendil-works/pi-coding-agent/core/session-manager v1.7.0).
+// (matching @earendil-works/pi-coding-agent/core/session-manager v1.9.0).
 package session
 
 import (
@@ -299,7 +299,8 @@ func generateShortID(existing map[string]int) string {
 	return newUUIDv7()
 }
 
-// DefaultSessionDir returns <agentDir>/sessions/--<encoded-cwd>--.
+// DefaultSessionDir returns <agentDir>/sessions/--<encoded-cwd>-- without creating it on disk.
+// The directory is created lazily when the first session file is written.
 func DefaultSessionDir(cwd, agentDir string) string {
 	if agentDir == "" {
 		home, _ := os.UserHomeDir()
@@ -312,9 +313,46 @@ func DefaultSessionDir(cwd, agentDir string) string {
 	trimmed := strings.TrimLeft(absCwd, `/\`)
 	replacer := strings.NewReplacer("/", "-", "\\", "-", ":", "-")
 	safe := "--" + replacer.Replace(trimmed) + "--"
-	dir := filepath.Join(agentDir, "sessions", safe)
-	_ = os.MkdirAll(dir, 0o700)
-	return dir
+	return filepath.Join(agentDir, "sessions", safe)
+}
+
+func pathsEqual(a, b string) bool {
+	if a == "" || b == "" {
+		return a == b
+	}
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA == nil && errB == nil {
+		return filepath.Clean(absA) == filepath.Clean(absB)
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func resolveSessionDirs(cwd, customSessionDir string, persist bool) (resolvedCwd, sessionDir, customDir string) {
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	if abs, err := filepath.Abs(cwd); err == nil {
+		resolvedCwd = abs
+	} else {
+		resolvedCwd = cwd
+	}
+	defaultDir := DefaultSessionDir(resolvedCwd, "")
+	if customSessionDir != "" && !pathsEqual(customSessionDir, defaultDir) {
+		if absCustom, err := filepath.Abs(customSessionDir); err == nil {
+			customDir = absCustom
+		} else {
+			customDir = filepath.Clean(customSessionDir)
+		}
+	}
+	if persist {
+		if customDir != "" {
+			sessionDir = customDir
+		} else {
+			sessionDir = defaultDir
+		}
+	}
+	return resolvedCwd, sessionDir, customDir
 }
 
 // EntryToContextMessages projects one Entry into model-visible AgentMessages.
@@ -566,21 +604,17 @@ type Manager struct {
 	labelTimestamps map[string]string
 	leafID          *string
 
-	cwd        string
-	sessionDir string
-	filePath   string
-	persist    bool
-	flushed    bool
+	cwd              string
+	sessionDir       string
+	customSessionDir string
+	filePath         string
+	persist          bool
+	flushed          bool
 }
 
 // Create creates a new persisted session manager in sessionDir (or DefaultSessionDir if empty).
+// The session directory is created lazily when the first conversation entry is flushed.
 func Create(cwd, sessionDir string, opts *NewSessionOptions) (*Manager, error) {
-	if sessionDir == "" {
-		sessionDir = DefaultSessionDir(cwd, "")
-	}
-	if err := os.MkdirAll(sessionDir, 0o700); err != nil {
-		return nil, err
-	}
 	m := newEmptyManager(cwd, sessionDir, true, opts)
 	return m, nil
 }
@@ -593,7 +627,8 @@ func InMemory(cwd string, opts *NewSessionOptions) *Manager {
 	return newEmptyManager(cwd, "", false, opts)
 }
 
-func newEmptyManager(cwd, sessionDir string, persist bool, opts *NewSessionOptions) *Manager {
+func newEmptyManager(cwd, customSessionDir string, persist bool, opts *NewSessionOptions) *Manager {
+	resolvedCwd, sessionDir, customDir := resolveSessionDirs(cwd, customSessionDir, persist)
 	id := newUUIDv7()
 	parent := ""
 	if opts != nil {
@@ -608,7 +643,7 @@ func newEmptyManager(cwd, sessionDir string, persist bool, opts *NewSessionOptio
 		Version:       CurrentVersion,
 		ID:            id,
 		Timestamp:     now.Format(time.RFC3339Nano),
-		Cwd:           cwd,
+		Cwd:           resolvedCwd,
 		ParentSession: parent,
 	}
 	filePath := ""
@@ -617,18 +652,21 @@ func newEmptyManager(cwd, sessionDir string, persist bool, opts *NewSessionOptio
 		filePath = filepath.Join(sessionDir, fmt.Sprintf("%s_%s.jsonl", tsPrefix, id))
 	}
 	return &Manager{
-		header:          hdr,
-		byID:            make(map[string]int),
-		labels:          make(map[string]string),
-		labelTimestamps: make(map[string]string),
-		cwd:             cwd,
-		sessionDir:      sessionDir,
-		filePath:        filePath,
-		persist:         persist,
+		header:           hdr,
+		byID:             make(map[string]int),
+		labels:           make(map[string]string),
+		labelTimestamps:  make(map[string]string),
+		cwd:              resolvedCwd,
+		sessionDir:       sessionDir,
+		customSessionDir: customDir,
+		filePath:         filePath,
+		persist:          persist,
 	}
 }
 
 // Open loads an existing JSONL session file from disk (migrating v1/v2 -> v3 if needed).
+// When sessionDir is empty, /new and /fork default to DefaultSessionDir(cwd) rather than
+// the parent folder of path (matching Pi 1.9.0 SessionManager.open).
 func Open(path, sessionDir, cwdOverride string) (*Manager, error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
@@ -638,24 +676,23 @@ func Open(path, sessionDir, cwdOverride string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	if sessionDir == "" {
-		sessionDir = filepath.Dir(absPath)
-	}
 	cwd := hdr.Cwd
 	if cwdOverride != "" {
 		cwd = cwdOverride
 	}
+	resolvedCwd, resolvedDir, customDir := resolveSessionDirs(cwd, sessionDir, true)
 	m := &Manager{
-		header:          hdr,
-		entries:         entries,
-		byID:            make(map[string]int, len(entries)),
-		labels:          make(map[string]string),
-		labelTimestamps: make(map[string]string),
-		cwd:             cwd,
-		sessionDir:      sessionDir,
-		filePath:        absPath,
-		persist:         true,
-		flushed:         true,
+		header:           hdr,
+		entries:          entries,
+		byID:             make(map[string]int, len(entries)),
+		labels:           make(map[string]string),
+		labelTimestamps:  make(map[string]string),
+		cwd:              resolvedCwd,
+		sessionDir:       resolvedDir,
+		customSessionDir: customDir,
+		filePath:         absPath,
+		persist:          true,
+		flushed:          true,
 	}
 	m.rebuildIndexLocked()
 	if migrated {
@@ -664,17 +701,19 @@ func Open(path, sessionDir, cwdOverride string) (*Manager, error) {
 	return m, nil
 }
 
-// ContinueRecent opens the most recently modified session in sessionDir (for cwd if non-empty),
-// or creates a new session when none exists.
+// ContinueRecent opens the most recently modified session in sessionDir (filtering by cwd
+// when a custom session directory is shared across projects), or creates a new session when none exists.
 func ContinueRecent(cwd, sessionDir string) (*Manager, error) {
-	if sessionDir == "" {
-		sessionDir = DefaultSessionDir(cwd, "")
+	resolvedCwd, resolvedDir, customDir := resolveSessionDirs(cwd, sessionDir, true)
+	filterCwd := ""
+	if customDir != "" {
+		filterCwd = resolvedCwd
 	}
-	recent := FindMostRecentSession(sessionDir, cwd)
+	recent := FindMostRecentSession(resolvedDir, filterCwd)
 	if recent != "" {
-		return Open(recent, sessionDir, cwd)
+		return Open(recent, customDir, resolvedCwd)
 	}
-	return Create(cwd, sessionDir, nil)
+	return Create(resolvedCwd, customDir, nil)
 }
 
 // FindMostRecentSession returns the newest .jsonl session path in sessionDir.
@@ -843,13 +882,15 @@ func (m *Manager) rebuildIndexLocked() {
 func (m *Manager) NewSession(opts *NewSessionOptions) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	fresh := newEmptyManager(m.cwd, m.sessionDir, m.persist, opts)
+	fresh := newEmptyManager(m.cwd, m.customSessionDir, m.persist, opts)
 	m.header = fresh.header
 	m.entries = nil
 	m.byID = make(map[string]int)
 	m.labels = make(map[string]string)
 	m.labelTimestamps = make(map[string]string)
 	m.leafID = nil
+	m.sessionDir = fresh.sessionDir
+	m.customSessionDir = fresh.customSessionDir
 	m.filePath = fresh.filePath
 	m.flushed = false
 	return m.filePath
@@ -857,7 +898,11 @@ func (m *Manager) NewSession(opts *NewSessionOptions) string {
 
 // SetSessionFile switches to another existing session file on disk.
 func (m *Manager) SetSessionFile(path string) error {
-	loaded, err := Open(path, m.sessionDir, m.cwd)
+	m.mu.RLock()
+	customDir := m.customSessionDir
+	cwd := m.cwd
+	m.mu.RUnlock()
+	loaded, err := Open(path, customDir, cwd)
 	if err != nil {
 		return err
 	}
@@ -869,6 +914,9 @@ func (m *Manager) SetSessionFile(path string) error {
 	m.labels = loaded.labels
 	m.labelTimestamps = loaded.labelTimestamps
 	m.leafID = loaded.leafID
+	m.cwd = loaded.cwd
+	m.sessionDir = loaded.sessionDir
+	m.customSessionDir = loaded.customSessionDir
 	m.filePath = loaded.filePath
 	m.persist = true
 	m.flushed = true
@@ -889,11 +937,25 @@ func (m *Manager) SessionFile() string {
 	return m.filePath
 }
 
-// SessionDir returns the session directory.
+// SessionDir returns the session directory where /new and /fork create files.
 func (m *Manager) SessionDir() string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.sessionDir
+}
+
+// CustomSessionDir returns the explicit custom session directory (or "" when using the cwd's default).
+func (m *Manager) CustomSessionDir() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.customSessionDir
+}
+
+// UsesDefaultSessionDir reports whether sessions use the cwd's default directory rather than a custom directory.
+func (m *Manager) UsesDefaultSessionDir() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.customSessionDir == ""
 }
 
 // Cwd returns the session's working directory.
@@ -1047,7 +1109,7 @@ func (m *Manager) CreateBranchedSession(leafID string) (string, error) {
 	defer m.mu.Unlock()
 	path := buildPath(m.entries, &leafID, true)
 	parentFile := m.filePath
-	fresh := newEmptyManager(m.cwd, m.sessionDir, m.persist, &NewSessionOptions{
+	fresh := newEmptyManager(m.cwd, m.customSessionDir, m.persist, &NewSessionOptions{
 		ParentSession: parentFile,
 	})
 	m.header = fresh.header
@@ -1131,6 +1193,9 @@ func (m *Manager) persistEntryLocked(e Entry) error {
 	if err != nil {
 		return err
 	}
+	if err := os.MkdirAll(filepath.Dir(m.filePath), 0o700); err != nil {
+		return err
+	}
 	f, err := os.OpenFile(m.filePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
@@ -1196,6 +1261,21 @@ func (m *Manager) AppendModelChange(provider, modelID string) (Entry, error) {
 		Type:     EntryTypeModelChange,
 		Provider: provider,
 		ModelID:  modelID,
+	})
+}
+
+// AppendUsage appends a non-context usage entry for out-of-turn model calls (e.g. extension side calls).
+func (m *Manager) AppendUsage(kind, provider, model string, usage ai.Usage, note string) (Entry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	uCopy := usage
+	return m.appendEntryLocked(Entry{
+		Type:     EntryTypeUsage,
+		Kind:     kind,
+		Provider: provider,
+		Model:    model,
+		Usage:    &uCopy,
+		Note:     note,
 	})
 }
 

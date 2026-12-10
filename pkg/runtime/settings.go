@@ -7,6 +7,7 @@ import (
 
 	"pi-go/pkg/agent"
 	"pi-go/pkg/ai"
+	"pi-go/pkg/codemode"
 	"pi-go/pkg/compaction"
 )
 
@@ -23,6 +24,8 @@ type UserSettings struct {
 	Prompts              []string
 	Compaction           compaction.Settings
 	Retry                RetrySettings
+	CodemodeMode         string
+	CodemodeInlineBudget int
 }
 
 type rawSettingsJSON struct {
@@ -48,16 +51,22 @@ type rawSettingsJSON struct {
 		BaseDelay  *int64 `json:"baseDelayMs"`
 		MaxDelay   *int64 `json:"maxDelayMs"`
 	} `json:"retry"`
+	Codemode *struct {
+		Mode         string `json:"mode"`
+		InlineBudget *int   `json:"inlineBudget"`
+	} `json:"codemode"`
 }
 
 // LoadUserSettings merges <agentDir>/settings.json and <cwd>/.pi/settings.json over Pi defaults.
 func LoadUserSettings(agentDir, cwd string) UserSettings {
 	out := UserSettings{
-		SteeringMode:     agent.QueueOneAtATime,
-		FollowUpMode:     agent.QueueOneAtATime,
-		AutoResizeImages: true,
-		Compaction:       compaction.DefaultSettings,
-		Retry:            DefaultRetrySettings,
+		SteeringMode:         agent.QueueOneAtATime,
+		FollowUpMode:         agent.QueueOneAtATime,
+		AutoResizeImages:     true,
+		Compaction:           compaction.DefaultSettings,
+		Retry:                DefaultRetrySettings,
+		CodemodeMode:         "on",
+		CodemodeInlineBudget: codemode.DefaultInlineBudget,
 	}
 
 	var paths []string
@@ -127,6 +136,14 @@ func LoadUserSettings(agentDir, cwd string) UserSettings {
 			}
 			if r.MaxDelay != nil && *r.MaxDelay > 0 {
 				out.Retry.MaxDelay = *r.MaxDelay
+			}
+		}
+		if cm := raw.Codemode; cm != nil {
+			if cm.Mode == "only" || cm.Mode == "on" {
+				out.CodemodeMode = cm.Mode
+			}
+			if cm.InlineBudget != nil && *cm.InlineBudget >= 0 {
+				out.CodemodeInlineBudget = *cm.InlineBudget
 			}
 		}
 	}
