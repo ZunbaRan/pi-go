@@ -26,6 +26,7 @@ Pure Go (`CGO_ENABLED=0`) port of `@earendil-works/pi-coding-agent` (`v1.9.0`), 
 | `ext/bgworker` | Standalone optional extension for non-blocking Personal Agent background workers (`fresh` & `fork` context modes, explicit file contracts, passive 0-token `Controller.Subscribe` progress stream, idle-aware stall/error-streak watchdog, `WorkerExtensions`, and 100% immutable Prefix KV-Cache) with zero `pkg/*` core coupling |
 | `ext/fff` | Standalone pure-Go (`CGO_ENABLED=0`) port of `@ff-labs/pi-fff`: Smith-Waterman + Damerau-Levenshtein fuzzy file & content search, `definitions_only` 4-stage progressive fallback, Git dirty + frecency ranking, `read` file-not-found fuzzy path hints, and drop-in `find` / `grep` override with zero `pkg/*` core coupling |
 | `ext/bgproc` | Standalone managed background OS process extension (`bg_proc_start`, `bg_proc_status`, `bg_proc_logs`, `bg_proc_stop`) for dev servers, watchers, and daemons — isolated process groups, `/dev/null` stdin, bounded O(1) log ring + disk log files, duplicate-name guard (`restart: true`), startup crash detection, and auto-cleanup on session shutdown |
+| `ext/subagent` | Standalone subagent orchestration extension (`subagent` tool + `*subagent.Controller`): built-in specialist profiles (`scout`, `reviewer`, `oracle`, `planner`, `worker`, `delegate`), recursive `.pi/agents/**/*.md` frontmatter discovery, single / parallel fan-out / `{previous}` chain / async modes, 100% verbatim parent Prefix KV-Cache sharing on `context: "fork"`, retained `.jsonl` cold-resume, live `steer` / `wait` / `stop`, isolated Git worktrees, host verification `gate` commands, and 4-dimensional KV-Cache telemetry (`ComputeCacheMetrics`) |
 
 ## Build & Verify
 
@@ -73,9 +74,9 @@ func StartEmbedded(ctx context.Context, mcpSrv *gomcp.Server, apiKey string) (*s
 }
 ```
 
-## Optional Drop-In Extensions (`ext/fff`, `ext/bgworker` & `ext/bgproc`)
+## Optional Drop-In Extensions (`ext/subagent`, `ext/fff`, `ext/bgworker` & `ext/bgproc`)
 
-`ext/fff`, `ext/bgworker`, and `ext/bgproc` plug purely into `pkg/extensions.API` with **zero reverse imports** from `pkg/*` or `cmd/*`, keeping the core 1:1 aligned with upstream `@earendil-works/pi-coding-agent` (`v1.9.0`) while preserving 100% Prefix KV-Cache stability:
+`ext/subagent`, `ext/fff`, `ext/bgworker`, and `ext/bgproc` plug purely into `pkg/extensions.API` with **zero reverse imports** from `pkg/*` or `cmd/*`, keeping the core 1:1 aligned with upstream `@earendil-works/pi-coding-agent` (`v1.9.0`) while preserving 100% Prefix KV-Cache stability:
 
 ```go
 package example
