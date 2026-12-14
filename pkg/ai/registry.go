@@ -8,19 +8,26 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 )
 
-// APIDriver implements a wire protocol (e.g. "openai-completions", and future
-// "anthropic-messages", "openai-responses", "google-generative-ai", etc.).
+// APIDriver implements a wire protocol (e.g. "openai-completions", "openai-responses",
+// "openai-codex-responses", "antigravity-acp", etc.).
 type APIDriver interface {
 	API() string
 	Stream(ctx context.Context, model Model, transcript TranscriptContext, opts StreamOptions) *EventStream
 }
 
-// Provider defines a pluggable model provider (e.g. "deepseek", or custom entries from models.json).
+// SessionCloser is optionally implemented by stateful APIDrivers (such as ACP subprocess drivers)
+// to release per-session resources when a SessionRuntime closes.
+type SessionCloser interface {
+	CloseSession(sessionID string)
+}
+
+// Provider defines a pluggable model provider (e.g. "deepseek", "openai", "antigravity", or custom entries from models.json).
 type Provider struct {
 	ID         string
 	Name       string
@@ -28,9 +35,11 @@ type Provider struct {
 	API        string
 	EnvKeys    []string          // Environment variable names checked in order (e.g. ["DEEPSEEK_API_KEY"])
 	StaticKey  string            // Optional literal/resolved key from models.json
+	AuthHeader *bool             // When false, omits Authorization: Bearer and treats auth as configured
 	Headers    map[string]string // Optional provider-level headers
 	Models     []Model
 	ResolveKey func(env map[string]string) string
+	HasAuth    func(env map[string]string) bool // Optional non-key auth probe (e.g. official agy acp CLI sign-in)
 }
 
 // APIKey resolves the API key for this provider from opts, env map, or os.Getenv.
@@ -179,6 +188,9 @@ func (r *Registry) Clone() *Registry {
 			pCopy := *p
 			pCopy.EnvKeys = append([]string(nil), p.EnvKeys...)
 			pCopy.Models = append([]Model(nil), p.Models...)
+			if p.AuthHeader != nil {
+				pCopy.AuthHeader = BoolPtr(*p.AuthHeader)
+			}
 			if p.Headers != nil {
 				pCopy.Headers = make(map[string]string, len(p.Headers))
 				for hk, hv := range p.Headers {
@@ -216,6 +228,46 @@ func (r *Registry) RegisterAPIDriver(d APIDriver) {
 	r.drivers[d.API()] = d
 }
 
+// CloseSession notifies stateful APIDrivers that sessionID has ended.
+func (r *Registry) CloseSession(sessionID string) {
+	if r == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	r.mu.RLock()
+	drivers := make([]APIDriver, 0, len(r.drivers))
+	for _, d := range r.drivers {
+		drivers = append(drivers, d)
+	}
+	r.mu.RUnlock()
+	for _, d := range drivers {
+		if sc, ok := d.(SessionCloser); ok {
+			sc.CloseSession(sessionID)
+		}
+	}
+}
+
+// Close shuts down any io.Closer APIDrivers owned by r.
+func (r *Registry) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	drivers := make([]APIDriver, 0, len(r.drivers))
+	for _, d := range r.drivers {
+		drivers = append(drivers, d)
+	}
+	r.mu.RUnlock()
+	var firstErr error
+	for _, d := range drivers {
+		if c, ok := d.(interface{ Close() error }); ok {
+			if err := c.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
 // RegisterProvider registers or replaces a model provider plugin.
 func (r *Registry) RegisterProvider(p Provider) {
 	r.mu.Lock()
@@ -236,6 +288,9 @@ func (r *Registry) RegisterProvider(p Provider) {
 		}
 		if len(m.Input) == 0 {
 			m.Input = []string{"text"}
+		}
+		if p.AuthHeader != nil && (m.Compat == nil || m.Compat.AuthHeader == nil) {
+			m.Compat = MergeCompat(&Compat{AuthHeader: BoolPtr(*p.AuthHeader)}, m.Compat)
 		}
 		normModels[i] = m
 	}
@@ -353,20 +408,35 @@ func (r *Registry) resolveKeyLocked(providerID, explicit string, env map[string]
 	return ""
 }
 
-// HasConfiguredAuth reports whether providerID has credentials via auth.json, env, StaticKey, headers, or virtual models.
-func (r *Registry) HasConfiguredAuth(providerID string, env map[string]string) bool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
+func (r *Registry) providerHasAuthLocked(providerID string, env map[string]string) bool {
+	if r.authStorage != nil && r.authStorage.HasUsableCredential(providerID, env) {
+		return true
+	}
 	if r.resolveKeyLocked(providerID, "", env) != "" {
 		return true
 	}
-	if p, ok := r.providers[providerID]; ok && len(p.Headers) > 0 {
-		return true
+	if p, ok := r.providers[providerID]; ok && p != nil {
+		if len(p.Headers) > 0 {
+			return true
+		}
+		if p.AuthHeader != nil && !*p.AuthHeader {
+			return true
+		}
+		if p.HasAuth != nil && p.HasAuth(env) {
+			return true
+		}
 	}
 	if len(r.virtualModels[providerID]) > 0 {
 		return true
 	}
 	return false
+}
+
+// HasConfiguredAuth reports whether providerID has credentials via auth.json, env, StaticKey, headers, authHeader:false, HasAuth, or virtual models.
+func (r *Registry) HasConfiguredAuth(providerID string, env map[string]string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.providerHasAuthLocked(providerID, env)
 }
 
 // Provider returns a registered provider by ID.
@@ -425,15 +495,13 @@ func (r *Registry) AllModels() []Model {
 	return out
 }
 
-// AvailableModels returns models whose provider has configured auth (auth.json, env, StaticKey, headers, or virtual models).
+// AvailableModels returns models whose provider has configured auth (auth.json, env, StaticKey, headers, authHeader:false, HasAuth, or virtual models).
 func (r *Registry) AvailableModels(env map[string]string) []Model {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	var out []Model
 	for _, id := range r.orderedProviderIDsLocked() {
-		p := r.providers[id]
-		hasAuth := r.resolveKeyLocked(id, "", env) != "" || (p != nil && len(p.Headers) > 0) || len(r.virtualModels[id]) > 0
-		if hasAuth {
+		if r.providerHasAuthLocked(id, env) {
 			out = append(out, r.modelsForProviderLocked(id)...)
 		}
 	}
@@ -512,8 +580,12 @@ func (r *Registry) Stream(ctx context.Context, model Model, transcript Transcrip
 		}
 	}
 	driver, ok := r.drivers[model.API]
-	prov := r.providers[model.Provider]
-	resolvedKey := r.resolveKeyLocked(model.Provider, opts.APIKey, opts.Env)
+	var provCopy *Provider
+	if p := r.providers[model.Provider]; p != nil {
+		cp := *p
+		provCopy = &cp
+	}
+	authStore := r.authStorage
 	r.mu.RUnlock()
 
 	if !ok {
@@ -535,17 +607,56 @@ func (r *Registry) Stream(ctx context.Context, model Model, transcript Transcrip
 	}
 
 	if opts.APIKey == "" {
+		resolvedKey := ""
+		if authStore != nil {
+			key, hasStored, refreshErr := authStore.ResolveOrRefreshKey(ctx, model.Provider, opts.Env)
+			if refreshErr != nil {
+				// If an ambient env or StaticKey fallback exists, allow it; otherwise surface the refresh failure cleanly.
+				fallbackKey := ""
+				if provCopy != nil {
+					fallbackKey = provCopy.APIKey("", opts.Env)
+				}
+				if fallbackKey == "" {
+					s := NewEventStream(4)
+					errMsg := Message{
+						Role:            RoleAssistant,
+						Content:         []ContentBlock{},
+						ContentIsBlocks: true,
+						API:             model.API,
+						Provider:        model.Provider,
+						Model:           model.ID,
+						StopReason:      StopError,
+						ErrorMessage:    fmt.Sprintf("OAuth token refresh failed for %s: %v", model.Provider, refreshErr),
+						Timestamp:       NowMillis(),
+					}
+					s.Push(AssistantMessageEvent{Type: AssistantEventError, Reason: StopError, Error: &errMsg})
+					s.End(&errMsg)
+					return s
+				}
+				resolvedKey = fallbackKey
+			} else if hasStored {
+				resolvedKey = key
+			}
+		}
+		if resolvedKey == "" && provCopy != nil {
+			resolvedKey = provCopy.APIKey("", opts.Env)
+		}
 		opts.APIKey = resolvedKey
 	}
-	if prov != nil && len(prov.Headers) > 0 {
-		merged := make(map[string]string, len(prov.Headers)+len(opts.Headers))
-		for k, v := range prov.Headers {
-			merged[k] = ExpandEnvPlaceholders(v, opts.Env)
+	if provCopy != nil {
+		if provCopy.AuthHeader != nil && (model.Compat == nil || model.Compat.AuthHeader == nil) {
+			model.Compat = MergeCompat(&Compat{AuthHeader: BoolPtr(*provCopy.AuthHeader)}, model.Compat)
 		}
-		for k, v := range opts.Headers {
-			merged[k] = v
+		if len(provCopy.Headers) > 0 {
+			merged := make(map[string]string, len(provCopy.Headers)+len(opts.Headers))
+			for k, v := range provCopy.Headers {
+				merged[k] = ExpandEnvPlaceholders(v, opts.Env)
+			}
+			for k, v := range opts.Headers {
+				merged[k] = v
+			}
+			opts.Headers = merged
 		}
-		opts.Headers = merged
 	}
 	return driver.Stream(ctx, model, transcript, opts)
 }
@@ -601,6 +712,30 @@ func MergeCompat(base, override *Compat) *Compat {
 		}
 		if override.SupportsMidConvoToolAdditions != nil {
 			out.SupportsMidConvoToolAdditions = override.SupportsMidConvoToolAdditions
+		}
+		if override.SessionAffinityFormat != "" {
+			out.SessionAffinityFormat = override.SessionAffinityFormat
+		}
+		if override.SupportsLongCacheRetention != nil {
+			out.SupportsLongCacheRetention = override.SupportsLongCacheRetention
+		}
+		if override.SupportsExplicitPromptCacheMode != nil {
+			out.SupportsExplicitPromptCacheMode = override.SupportsExplicitPromptCacheMode
+		}
+		if override.SupportsMaxOutputTokens != nil {
+			out.SupportsMaxOutputTokens = override.SupportsMaxOutputTokens
+		}
+		if override.SupportsOpenAIGrammarTools != nil {
+			out.SupportsOpenAIGrammarTools = override.SupportsOpenAIGrammarTools
+		}
+		if override.SupportsAdditionalTools != nil {
+			out.SupportsAdditionalTools = override.SupportsAdditionalTools
+		}
+		if override.SupportsToolSearch != nil {
+			out.SupportsToolSearch = override.SupportsToolSearch
+		}
+		if override.AuthHeader != nil {
+			out.AuthHeader = override.AuthHeader
 		}
 	}
 	return &out
@@ -743,6 +878,7 @@ type modelOverrideJSON struct {
 	Rank             *int              `json:"rank"`
 	Reasoning        *bool             `json:"reasoning"`
 	ThinkingLevelMap map[string]any    `json:"thinkingLevelMap"`
+	ReasoningEfforts json.RawMessage   `json:"reasoningEfforts"`
 	Input            []string          `json:"input"`
 	Cost             *ModelCost        `json:"cost"`
 	ContextWindow    int               `json:"contextWindow"`
@@ -751,7 +887,7 @@ type modelOverrideJSON struct {
 	Compat           *Compat           `json:"compat"`
 }
 
-// modelsJSONFile matches Pi's <agentDir>/models.json schema (including provider-level compat & modelOverrides).
+// modelsJSONFile matches Pi's <agentDir>/models.json schema (including provider-level compat, authHeader, reasoningEfforts & modelOverrides).
 type modelsJSONFile struct {
 	Providers map[string]struct {
 		Name           string                       `json:"name"`
@@ -771,6 +907,7 @@ type modelsJSONFile struct {
 			BaseURL          string            `json:"baseUrl"`
 			Reasoning        bool              `json:"reasoning"`
 			ThinkingLevelMap map[string]any    `json:"thinkingLevelMap"`
+			ReasoningEfforts json.RawMessage   `json:"reasoningEfforts"`
 			Input            []string          `json:"input"`
 			Cost             ModelCost         `json:"cost"`
 			ContextWindow    int               `json:"contextWindow"`
@@ -779,6 +916,75 @@ type modelsJSONFile struct {
 			Compat           *Compat           `json:"compat"`
 		} `json:"models"`
 	} `json:"providers"`
+}
+
+// parseReasoningEfforts converts either an array of supported levels (e.g. ["low","medium","high"])
+// or a map (e.g. {"low":"low","xhigh":"xhigh"}) into a ThinkingLevelMap compatible with Pi.
+func parseReasoningEfforts(raw json.RawMessage) map[string]any {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var list []string
+		if err := json.Unmarshal(raw, &list); err != nil || len(list) == 0 {
+			return nil
+		}
+		allowed := make(map[string]bool, len(list))
+		for _, item := range list {
+			if s := strings.ToLower(strings.TrimSpace(item)); s != "" {
+				allowed[s] = true
+			}
+		}
+		out := make(map[string]any, len(AllThinkingLevels))
+		for _, lvl := range AllThinkingLevels {
+			k := string(lvl)
+			if allowed[k] {
+				if lvl == ThinkingOff {
+					out[k] = "none"
+				} else {
+					out[k] = k
+				}
+			} else if lvl != ThinkingOff {
+				out[k] = nil
+			}
+		}
+		return out
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err == nil && len(m) > 0 {
+		return m
+	}
+	return nil
+}
+
+func isNativeOpenAIBaseURL(baseURL string) bool {
+	low := strings.ToLower(strings.TrimSpace(baseURL))
+	return strings.Contains(low, "api.openai.com") || strings.Contains(low, ".openai.azure.com")
+}
+
+// CustomCompatDefaults returns safe compatibility defaults for custom third-party
+// OpenAI-compatible endpoints (matching DS-Bot's CUSTOM_COMPAT), preventing 400 rejections
+// on gateways that do not support OpenAI's "developer" role or "store" field unless explicitly overridden.
+func CustomCompatDefaults(api, baseURL string) *Compat {
+	if isNativeOpenAIBaseURL(baseURL) {
+		return nil
+	}
+	switch api {
+	case "openai-responses":
+		return &Compat{
+			SupportsStore:         BoolPtr(false),
+			SupportsDeveloperRole: BoolPtr(false),
+		}
+	case "openai-completions":
+		return &Compat{
+			SupportsStore:         BoolPtr(false),
+			SupportsDeveloperRole: BoolPtr(false),
+			MaxTokensField:        "max_tokens",
+		}
+	default:
+		return nil
+	}
 }
 
 func mergeThinkingMap(base, override map[string]any) map[string]any {
@@ -807,6 +1013,12 @@ func applyModelOverride(m Model, ov modelOverrideJSON) Model {
 	}
 	if ov.Reasoning != nil {
 		m.Reasoning = *ov.Reasoning
+	}
+	if eff := parseReasoningEfforts(ov.ReasoningEfforts); len(eff) > 0 {
+		m.ThinkingLevelMap = mergeThinkingMap(m.ThinkingLevelMap, eff)
+		if ov.Reasoning == nil {
+			m.Reasoning = true
+		}
 	}
 	if len(ov.ThinkingLevelMap) > 0 {
 		m.ThinkingLevelMap = mergeThinkingMap(m.ThinkingLevelMap, ov.ThinkingLevelMap)
@@ -920,11 +1132,14 @@ func (r *Registry) LoadModelsJSON(path string) error {
 				}
 				var baseCompat *Compat
 				if hasPrev {
-					baseCompat = prev.Compat
+					baseCompat = MergeCompat(prev.Compat, cfg.Compat)
 				} else if hasExisting && len(existing.Models) > 0 {
 					baseCompat = MergeCompat(existing.Models[0].Compat, cfg.Compat)
 				} else {
-					baseCompat = cfg.Compat
+					baseCompat = MergeCompat(CustomCompatDefaults(mAPI, mBase), cfg.Compat)
+				}
+				if cfg.AuthHeader != nil {
+					baseCompat = MergeCompat(&Compat{AuthHeader: BoolPtr(*cfg.AuthHeader)}, baseCompat)
 				}
 				compat := MergeCompat(baseCompat, cm.Compat)
 
@@ -932,7 +1147,9 @@ func (r *Registry) LoadModelsJSON(path string) error {
 				if hasPrev {
 					baseMap = prev.ThinkingLevelMap
 				}
-				tMap := mergeThinkingMap(baseMap, cm.ThinkingLevelMap)
+				effMap := parseReasoningEfforts(cm.ReasoningEfforts)
+				tMap := mergeThinkingMap(mergeThinkingMap(baseMap, effMap), cm.ThinkingLevelMap)
+				reasoning := cm.Reasoning || len(effMap) > 0
 
 				label := cm.Label
 				if label == "" && hasPrev {
@@ -953,7 +1170,7 @@ func (r *Registry) LoadModelsJSON(path string) error {
 					API:              mAPI,
 					Provider:         id,
 					BaseURL:          mBase,
-					Reasoning:        cm.Reasoning,
+					Reasoning:        reasoning,
 					ThinkingLevelMap: tMap,
 					Input:            cm.Input,
 					Cost:             cm.Cost,
@@ -1013,16 +1230,91 @@ func (r *Registry) LoadModelsJSON(path string) error {
 				provName = id
 			}
 		}
+		authHeader := cfg.AuthHeader
+		if authHeader == nil && hasExisting && existing.AuthHeader != nil {
+			authHeader = BoolPtr(*existing.AuthHeader)
+		}
+		var hasAuthFn func(map[string]string) bool
+		var resolveKeyFn func(map[string]string) string
+		if hasExisting {
+			hasAuthFn = existing.HasAuth
+			resolveKeyFn = existing.ResolveKey
+		}
 		r.RegisterProvider(Provider{
-			ID:        id,
-			Name:      provName,
-			BaseURL:   baseURL,
-			API:       api,
-			EnvKeys:   envKeys,
-			StaticKey: staticKey,
-			Headers:   cfg.Headers,
-			Models:    models,
+			ID:         id,
+			Name:       provName,
+			BaseURL:    baseURL,
+			API:        api,
+			EnvKeys:    envKeys,
+			StaticKey:  staticKey,
+			AuthHeader: authHeader,
+			Headers:    cfg.Headers,
+			Models:     models,
+			ResolveKey: resolveKeyFn,
+			HasAuth:    hasAuthFn,
 		})
 	}
 	return nil
+}
+
+// CustomProviderOptions configures a custom OpenAI-compatible provider ("openai-responses" or "openai-completions").
+type CustomProviderOptions struct {
+	ID         string
+	Name       string
+	BaseURL    string
+	API        string // "openai-responses" or "openai-completions" (default: "openai-responses" if empty)
+	APIKey     string
+	EnvKeys    []string
+	AuthHeader *bool
+	Headers    map[string]string
+	Compat     *Compat
+	Models     []Model
+}
+
+// NewCustomProvider constructs a Provider for a custom OpenAI Responses or Chat Completions endpoint,
+// applying safe third-party gateway defaults (CustomCompatDefaults) unless overridden.
+func NewCustomProvider(opts CustomProviderOptions) Provider {
+	api := strings.TrimSpace(opts.API)
+	if api == "" {
+		api = "openai-responses"
+	}
+	name := strings.TrimSpace(opts.Name)
+	if name == "" {
+		name = opts.ID
+	}
+	baseCompat := MergeCompat(CustomCompatDefaults(api, opts.BaseURL), opts.Compat)
+	if opts.AuthHeader != nil {
+		baseCompat = MergeCompat(&Compat{AuthHeader: BoolPtr(*opts.AuthHeader)}, baseCompat)
+	}
+	models := make([]Model, len(opts.Models))
+	for i, m := range opts.Models {
+		if m.API == "" {
+			m.API = api
+		}
+		if m.Provider == "" {
+			m.Provider = opts.ID
+		}
+		if m.BaseURL == "" {
+			m.BaseURL = opts.BaseURL
+		}
+		if m.ContextWindow <= 0 {
+			m.ContextWindow = 128_000
+		}
+		if m.MaxTokens <= 0 {
+			m.MaxTokens = 16_384
+		}
+		m.Compat = MergeCompat(baseCompat, m.Compat)
+		models[i] = m
+	}
+	return Provider{
+		ID:         opts.ID,
+		Name:       name,
+		BaseURL:    opts.BaseURL,
+		API:        api,
+		EnvKeys:    slices.Clone(opts.EnvKeys),
+		StaticKey:  opts.APIKey,
+		AuthHeader: opts.AuthHeader,
+		Headers:    opts.Headers,
+		Models:     models,
+	}
 }

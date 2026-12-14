@@ -652,12 +652,22 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// ModelCostTier defines tiered pricing above an input token threshold.
+type ModelCostTier struct {
+	InputTokensAbove int     `json:"inputTokensAbove"`
+	Input            float64 `json:"input"`
+	Output           float64 `json:"output"`
+	CacheRead        float64 `json:"cacheRead"`
+	CacheWrite       float64 `json:"cacheWrite"`
+}
+
 // ModelCost defines per-1M-token USD pricing rates.
 type ModelCost struct {
-	Input      float64 `json:"input"`
-	Output     float64 `json:"output"`
-	CacheRead  float64 `json:"cacheRead"`
-	CacheWrite float64 `json:"cacheWrite"`
+	Input      float64         `json:"input"`
+	Output     float64         `json:"output"`
+	CacheRead  float64         `json:"cacheRead"`
+	CacheWrite float64         `json:"cacheWrite"`
+	Tiers      []ModelCostTier `json:"tiers,omitempty"`
 }
 
 // Compat configures OpenAI-compatible dialect quirks per provider/model.
@@ -676,6 +686,16 @@ type Compat struct {
 	SupportsStrictMode                          *bool  `json:"supportsStrictMode,omitempty"`
 	SupportsMidConvoSystemMessages              *bool  `json:"supportsMidConvoSystemMessages,omitempty"`
 	SupportsMidConvoToolAdditions               *bool  `json:"supportsMidConvoToolAdditions,omitempty"`
+
+	// OpenAI Responses API & Custom Gateway compatibility options
+	SessionAffinityFormat           string `json:"sessionAffinityFormat,omitempty"` // "openai", "openrouter", "none"
+	SupportsLongCacheRetention      *bool  `json:"supportsLongCacheRetention,omitempty"`
+	SupportsExplicitPromptCacheMode *bool  `json:"supportsExplicitPromptCacheMode,omitempty"`
+	SupportsMaxOutputTokens         *bool  `json:"supportsMaxOutputTokens,omitempty"`
+	SupportsOpenAIGrammarTools      *bool  `json:"supportsOpenAIGrammarTools,omitempty"`
+	SupportsAdditionalTools         *bool  `json:"supportsAdditionalTools,omitempty"`
+	SupportsToolSearch              *bool  `json:"supportsToolSearch,omitempty"`
+	AuthHeader                      *bool  `json:"authHeader,omitempty"`
 }
 
 // BoolPtr returns a pointer to v.
@@ -705,12 +725,30 @@ func (m Model) SupportsImages() bool {
 	return slices.Contains(m.Input, "image")
 }
 
-// CalculateCost computes USD cost fields on u from m.Cost (rates per 1M tokens).
+// CalculateCost computes USD cost fields on u from m.Cost (rates per 1M tokens),
+// applying tiered pricing when total input tokens exceed a configured tier threshold.
 func CalculateCost(m Model, u *Usage) {
-	u.Cost.Input = (float64(u.Input) / 1_000_000.0) * m.Cost.Input
-	u.Cost.Output = (float64(u.Output) / 1_000_000.0) * m.Cost.Output
-	u.Cost.CacheRead = (float64(u.CacheRead) / 1_000_000.0) * m.Cost.CacheRead
-	u.Cost.CacheWrite = (float64(u.CacheWrite) / 1_000_000.0) * m.Cost.CacheWrite
+	inRate := m.Cost.Input
+	outRate := m.Cost.Output
+	crRate := m.Cost.CacheRead
+	cwRate := m.Cost.CacheWrite
+	if len(m.Cost.Tiers) > 0 {
+		totalInput := u.Input + u.CacheRead + u.CacheWrite
+		bestThreshold := -1
+		for _, tier := range m.Cost.Tiers {
+			if totalInput > tier.InputTokensAbove && tier.InputTokensAbove > bestThreshold {
+				bestThreshold = tier.InputTokensAbove
+				inRate = tier.Input
+				outRate = tier.Output
+				crRate = tier.CacheRead
+				cwRate = tier.CacheWrite
+			}
+		}
+	}
+	u.Cost.Input = (float64(u.Input) / 1_000_000.0) * inRate
+	u.Cost.Output = (float64(u.Output) / 1_000_000.0) * outRate
+	u.Cost.CacheRead = (float64(u.CacheRead) / 1_000_000.0) * crRate
+	u.Cost.CacheWrite = (float64(u.CacheWrite) / 1_000_000.0) * cwRate
 	if !u.Cost.TotalFromProvider {
 		u.Cost.Total = u.Cost.Input + u.Cost.Output + u.Cost.CacheRead + u.Cost.CacheWrite
 	}
@@ -804,6 +842,8 @@ type StreamOptions struct {
 	Reasoning      ThinkingLevel
 	ToolChoice     string
 	SessionID      string
+	CacheRetention string // "short" (default), "long", or "none"
+	ServiceTier    string // "auto", "default", "flex", "priority", "fast"
 	Timeout        time.Duration
 	MaxRetries     int // transport-level retries (default 2)
 	MaxRetryDelay  time.Duration

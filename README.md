@@ -7,7 +7,9 @@ Pure Go (`CGO_ENABLED=0`) port of `@earendil-works/pi-coding-agent` (`v1.9.0`), 
 | Package | Responsibility |
 | --- | --- |
 | `pkg/ai` | Unified transcript model, streaming `EventStream`, partial JSON salvage/repair, schema validation (`IsToolSchemaDeclarable`), context-overflow & retryable-error classifiers, `<agentDir>/auth.json` credential storage, `pi-virtual` dynamic router models, `Model.Label` & `Model.Rank` fuzzy matching, and pluggable `APIDriver` + `Provider` registry (`models.json` compatible) |
-| `pkg/ai/openai` | Streaming SSE `openai-completions` driver with provider `compat` flags and OpenRouter `reasoning_details` / `reasoning_opaque` round-trip replay |
+| `pkg/ai/openai` | Streaming SSE `openai-completions` (`/v1/chat/completions`), `openai-responses` (`/v1/responses`), and `openai-codex-responses` (`/codex/responses`) drivers, full embedded `openai` & `openai-codex` model catalogs, `authHeader: false` local gateway support, and stateless `reasoning.encrypted_content` / `reasoning_details` round-trip replay |
+| `pkg/ai/oauth` | Official public-client OAuth 2.0 PKCE (`S256`) & headless Device-Code flows for OpenAI **"Sign in with ChatGPT"** (`dynamic_agent_client` + `chatgpt.tokens.use.direct` direct `/v1/responses` access) and **OpenAI Codex** (`app_EMoamEEZ73f0CkXaXp7hrann`), with automatic singleflight token refresh into `<agentDir>/auth.json` |
+| `pkg/ai/acp` | 100% ToS-compliant Google Antigravity pure **Agent Client Protocol (`agy acp`)** stdio JSON-RPC 2.0 driver & provider (`antigravity`), official `agy acp --login` / `agy logout` delegation (strict URL allowlist & zero OAuth token scraping/exposure), `session/set_config_option` (`model`, `thought_level`, `mode`), and authenticated `127.0.0.1` Streamable HTTP MCP client-tool bridge (`<=13.5KB` progressive schema packer + DNS-rebinding guards) |
 | `pkg/ai/deepseek` | First-party DeepSeek provider (`deepseek-flash`, `deepseek-v4-flash`, `deepseek-v4-pro`, `deepseek-chat`, `deepseek-reasoner`), `thinking` mode, mid-conversation system message support, multi-turn `reasoning_content` replay, and prompt-cache token accounting |
 | `pkg/agent` | Stateful `Agent` and multi-turn `RunAgentLoop` (`parallel` & `sequential` tool execution, `steer` & `followUp` queues, `BeforeToolCall`/`AfterToolCall` hooks, nested tool calls, `Abort`) |
 | `pkg/session` | Pi v3 append-only JSONL session tree manager (`id` / `parentId`, lazy directory & file creation, `AppendUsage`, `Branch`, `BranchWithSummary`, `Fork`, `ResetLeaf`, `context_edit`, `label`, v1/v2 → v3 migration) |
@@ -114,20 +116,79 @@ func NewPersonalAgentBackend(cwd, apiKey string) (*sdk.Backend, *bgworker.Contro
 }
 ```
 
-## Registering Additional Model Providers
+## Built-in Providers & Custom OpenAI-Compatible APIs
 
-Add a new protocol driver via `reg.RegisterAPIDriver(...)` or register an OpenAI-compatible provider via Go code or `<agentDir>/models.json`:
+### 1. Official OpenAI Auth (`openai` & `openai-codex`)
+
+```sh
+# Option A: Official "Sign in with ChatGPT" Dynamic Agent OAuth (direct https://api.openai.com/v1/responses)
+pi-go --login openai
+pi-go --provider openai --model gpt-5.4:high -p "Inspect go.mod"
+
+# Option B: Official OpenAI Codex Browser PKCE or Headless Device-Code OAuth
+pi-go --login openai-codex
+pi-go --login openai-codex-device
+pi-go --provider openai-codex --model gpt-5.3-codex -p "Run tests"
+
+# Option C: Standard OPENAI_API_KEY
+OPENAI_API_KEY=sk-... pi-go --provider openai --model gpt-5.4 -p "Hello"
+```
+
+### 2. Google Antigravity Pure ACP (`antigravity` via Official `agy acp`)
+
+`pi-go` never scrapes, extracts, or proxies Google/Antigravity OAuth tokens. All authentication and model execution delegate strictly to the unmodified official `agy` binary over stdio Agent Client Protocol (`agy acp`):
+
+```sh
+# Official Google login via `agy acp --login`
+pi-go --login antigravity
+pi-go --auth-status
+
+# Run with pi-go tools bridged over loopback Streamable HTTP MCP (<=13.5KB schema packer)
+pi-go --provider antigravity --model gemini-4-carbon:high -p "Summarize pkg/ai/acp"
+```
+
+### 3. Custom API (`openai-responses` `/v1/responses` & `openai-completions` `/v1/chat/completions`)
+
+Configure custom endpoints in `<agentDir>/models.json` (with safe third-party `CustomCompatDefaults`, `authHeader: false` for local servers, and `reasoningEfforts` / `thinkingLevelMap`) or in Go via `ai.NewCustomProvider`:
+
+```jsonc
+{
+  "providers": {
+    "my-responses-gw": {
+      "baseUrl": "https://gateway.example.com/v1",
+      "api": "openai-responses",
+      "apiKey": "${MY_GW_API_KEY}",
+      "models": [
+        {
+          "id": "gpt-5.4",
+          "reasoning": true,
+          "reasoningEfforts": ["low", "medium", "high", "xhigh"],
+          "contextWindow": 272000,
+          "maxTokens": 64000
+        }
+      ]
+    },
+    "local-vllm": {
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "api": "openai-completions",
+      "authHeader": false,
+      "models": [
+        { "id": "qwen3-coder-30b", "contextWindow": 131072, "maxTokens": 16384 }
+      ]
+    }
+  }
+}
+```
 
 ```go
 reg := runtime.DefaultRegistry()
-reg.RegisterProvider(ai.Provider{
-	ID:      "openrouter",
-	Name:    "OpenRouter",
-	BaseURL: "https://openrouter.ai/api/v1",
-	API:     "openai-completions",
-	EnvKeys: []string{"OPENROUTER_API_KEY"},
+reg.RegisterProvider(ai.NewCustomProvider(ai.CustomProviderOptions{
+	ID:      "custom-responses",
+	BaseURL: "https://gateway.example.com/v1",
+	API:     "openai-responses", // or "openai-completions"
+	EnvKeys: []string{"CUSTOM_API_KEY"},
 	Models: []ai.Model{
-		{ID: "deepseek/deepseek-r1", Reasoning: true, ContextWindow: 128000, MaxTokens: 16384},
+		{ID: "custom-model", Reasoning: true, ContextWindow: 128000, MaxTokens: 16384},
 	},
-})
+}))
 ```

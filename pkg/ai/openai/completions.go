@@ -34,8 +34,7 @@ type Driver struct {
 
 const defaultSSEIdleTimeout = 90 * time.Second
 
-// New creates a new OpenAI Chat Completions driver with production-hardened transport timeouts.
-func New() *Driver {
+func newDefaultHTTPClient() *http.Client {
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
@@ -49,9 +48,17 @@ func New() *Driver {
 		ExpectContinueTimeout: 1 * time.Second,
 		ResponseHeaderTimeout: 90 * time.Second,
 	}
+	return &http.Client{Transport: transport}
+}
+
+// DefaultUserAgent is sent on outgoing OpenAI-family HTTP requests.
+const DefaultUserAgent = "pi-go/1.9.2"
+
+// New creates a new OpenAI Chat Completions driver with production-hardened transport timeouts.
+func New() *Driver {
 	return &Driver{
-		Client:    &http.Client{Transport: transport},
-		UserAgent: "pi-go/1.9.1",
+		Client:    newDefaultHTTPClient(),
+		UserAgent: DefaultUserAgent,
 	}
 }
 
@@ -223,7 +230,7 @@ func (d *Driver) Stream(ctx context.Context, model ai.Model, transcript ai.Trans
 			stream.End(&final)
 		}
 
-		apiKey, err := resolveClientKey(model.Provider, opts.APIKey, opts.Headers, model.Headers)
+		apiKey, err := resolveClientKey(model, opts.APIKey, opts.Headers, model.Headers)
 		if err != nil {
 			failStream(err)
 			return
@@ -308,18 +315,25 @@ func (d *Driver) Stream(ctx context.Context, model ai.Model, transcript ai.Trans
 	return stream
 }
 
-func resolveClientKey(provider, apiKey string, optHeaders, modelHeaders map[string]string) (string, error) {
+func isAuthHeaderDisabled(model ai.Model) bool {
+	return model.Compat != nil && model.Compat.AuthHeader != nil && !*model.Compat.AuthHeader
+}
+
+func resolveClientKey(model ai.Model, apiKey string, optHeaders, modelHeaders map[string]string) (string, error) {
+	if isAuthHeaderDisabled(model) {
+		return "unused", nil
+	}
 	if apiKey != "" {
 		return apiKey, nil
 	}
 	for _, h := range []map[string]string{optHeaders, modelHeaders} {
 		for k, v := range h {
-			if strings.EqualFold(k, "authorization") && strings.TrimSpace(v) != "" {
+			if (strings.EqualFold(k, "authorization") || strings.EqualFold(k, "cf-aig-authorization")) && strings.TrimSpace(v) != "" {
 				return "unused", nil
 			}
 		}
 	}
-	return "", fmt.Errorf("No API key for provider: %s", provider)
+	return "", fmt.Errorf("No API key for provider: %s", model.Provider)
 }
 
 func buildCompletionsURL(baseURL string) string {
@@ -338,6 +352,18 @@ func (d *Driver) doWithRetry(
 	endpoint, apiKey string,
 	model ai.Model,
 	opts ai.StreamOptions,
+	bodyBytes []byte,
+) (*http.Response, error) {
+	return doHTTPWithRetry(ctx, client, d.UserAgent, endpoint, apiKey, model, opts, nil, bodyBytes)
+}
+
+func doHTTPWithRetry(
+	ctx context.Context,
+	client *http.Client,
+	userAgent, endpoint, apiKey string,
+	model ai.Model,
+	opts ai.StreamOptions,
+	defaultHeaders map[string]string,
 	bodyBytes []byte,
 ) (*http.Response, error) {
 	maxRetries := opts.MaxRetries
@@ -361,10 +387,13 @@ func (d *Driver) doWithRetry(
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "text/event-stream")
-		if d.UserAgent != "" {
-			req.Header.Set("User-Agent", d.UserAgent)
+		if userAgent != "" {
+			req.Header.Set("User-Agent", userAgent)
 		}
-		if apiKey != "" && apiKey != "unused" {
+		for k, v := range defaultHeaders {
+			req.Header.Set(k, v)
+		}
+		if !isAuthHeaderDisabled(model) && apiKey != "" && apiKey != "unused" {
 			req.Header.Set("Authorization", "Bearer "+apiKey)
 		}
 		for k, v := range model.Headers {
@@ -399,8 +428,8 @@ func (d *Driver) doWithRetry(
 		lastErr = errors.New(formatted)
 
 		retryableStatus := resp.StatusCode == 408 || resp.StatusCode == 429 || (resp.StatusCode >= 500 && resp.StatusCode != 501)
-		if retryableStatus && attempt < maxRetries {
-			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		if retryableStatus && attempt < maxRetries && !isTerminalQuotaError(string(errBody)) {
+			retryAfter := parseRetryAfterHeaders(resp.Header)
 			if maxDelay > 0 && retryAfter > maxDelay {
 				return nil, lastErr
 			}
@@ -412,6 +441,32 @@ func (d *Driver) doWithRetry(
 		return nil, lastErr
 	}
 	return nil, lastErr
+}
+
+func isTerminalQuotaError(body string) bool {
+	low := strings.ToLower(body)
+	for _, kw := range []string{
+		"gousagelimiterror",
+		"freeusagelimiterror",
+		"monthly usage limit reached",
+		"insufficient_quota",
+		"out of budget",
+		"subscription_sharing_usage_limit_exceeded",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseRetryAfterHeaders(h http.Header) time.Duration {
+	if msStr := strings.TrimSpace(h.Get("retry-after-ms")); msStr != "" {
+		if ms, err := strconv.ParseFloat(msStr, 64); err == nil && ms > 0 {
+			return time.Duration(ms * float64(time.Millisecond))
+		}
+	}
+	return parseRetryAfter(h.Get("Retry-After"))
 }
 
 func formatHTTPError(provider string, status int, body []byte) string {

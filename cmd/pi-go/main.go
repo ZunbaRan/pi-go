@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	"pi-go/pkg/ai"
+	"pi-go/pkg/ai/acp"
+	"pi-go/pkg/ai/oauth"
 	"pi-go/pkg/rpc"
 	"pi-go/pkg/runtime"
 	"pi-go/pkg/tools"
@@ -23,13 +26,16 @@ import (
 
 // Version is the target upstream Pi release version.
 // Can be overridden via PI_GO_COMPAT_VERSION when testing hosts that pin an older version string.
-const Version = "1.9.1"
+const Version = "1.9.2"
 
 type cliArgs struct {
 	help                bool
 	version             bool
 	listModels          bool
 	listModelsPattern   string
+	loginProvider       string
+	logoutProvider      string
+	authStatus          bool
 	mode                string // "", "text", "json", "rpc"
 	printMode           bool
 	continueRecent      bool
@@ -184,6 +190,15 @@ func parseCLIArgs(args []string) (cliArgs, error) {
 				out.listModelsPattern = args[i]
 			}
 
+		case arg == "--login" && i+1 < len(args):
+			i++
+			out.loginProvider = strings.TrimSpace(args[i])
+		case arg == "--logout" && i+1 < len(args):
+			i++
+			out.logoutProvider = strings.TrimSpace(args[i])
+		case arg == "--auth-status":
+			out.authStatus = true
+
 		case arg == "--no-extensions" || arg == "-ne":
 			out.noExtensions = true
 		case arg == "--no-skills" || arg == "-ns":
@@ -255,6 +270,9 @@ Options:
   --no-tools, -nt                Disable all tools
   --no-mcp                       Disable MCP servers
   --no-context-files, -nc        Skip loading AGENTS.md / CLAUDE.md
+  --login <provider>             Official OAuth / ACP login (openai, openai-codex, openai-codex-device, antigravity)
+  --logout <provider>            Remove stored auth or sign out (openai, openai-codex, antigravity, or custom provider)
+  --auth-status                  Show non-secret authentication status across providers
   --list-models [pattern]        List registered models and exit
   --version, -v                  Print version and exit
   --help, -h                     Show this help`)
@@ -390,6 +408,11 @@ func run() int {
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stopSignals()
 
+	if parsed.authStatus || parsed.loginProvider != "" || parsed.logoutProvider != "" {
+		agentDir := runtime.ResolveAgentDir(parsed.agentDir, nil)
+		return runAuthCommand(ctx, agentDir, parsed)
+	}
+
 	rt, err := runtime.New(ctx, runtime.Options{
 		Cwd:                 cwd,
 		AgentDir:            parsed.agentDir,
@@ -515,4 +538,165 @@ func run() int {
 	}
 
 	return 0
+}
+
+func runAuthCommand(ctx context.Context, agentDir string, parsed cliArgs) int {
+	authPath := filepath.Join(agentDir, "auth.json")
+	store, err := ai.LoadAuthStorage(authPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to load %s: %v\n", authPath, err)
+		return 1
+	}
+
+	if parsed.authStatus {
+		entries := store.List()
+		fmt.Printf("Auth storage: %s\n", authPath)
+		if len(entries) == 0 {
+			fmt.Println("  (no credentials stored in auth.json)")
+		}
+		for _, info := range entries {
+			status := string(info.Type)
+			if info.Type == ai.CredentialOAuth {
+				if info.Expired {
+					status += " (expired, will auto-refresh)"
+				} else {
+					status += " (active)"
+				}
+			}
+			fmt.Printf("  %-20s %s\n", info.ProviderID, status)
+		}
+		agyStatus := acp.ProbeSignIn(acp.AuthOptions{
+			ProfileDir: os.Getenv("PI_ACP_PROFILE_DIR"),
+		})
+		switch {
+		case !agyStatus.BinaryFound:
+			fmt.Printf("  %-20s agy binary not found on PATH\n", acp.ProviderID)
+		case agyStatus.SignedIn:
+			hint := agyStatus.Source
+			if agyStatus.AccountHint != "" {
+				hint += ": " + agyStatus.AccountHint
+			}
+			fmt.Printf("  %-20s official agy acp signed in (%s)\n", acp.ProviderID, hint)
+		default:
+			fmt.Printf("  %-20s agy installed (%s), not signed in\n", acp.ProviderID, agyStatus.BinaryPath)
+		}
+		return 0
+	}
+
+	if prov := strings.ToLower(parsed.logoutProvider); prov != "" {
+		if prov == acp.ProviderID || prov == "agy" {
+			if err := acp.Logout(ctx, acp.AuthOptions{ProfileDir: os.Getenv("PI_ACP_PROFILE_DIR")}); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			fmt.Println("Signed out of Google Antigravity (`agy logout`).")
+			return 0
+		}
+		if err := store.Delete(prov); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Printf("Removed stored credentials for %q from %s.\n", prov, authPath)
+		return 0
+	}
+
+	prov := strings.ToLower(parsed.loginProvider)
+	interaction := oauth.Interaction{
+		OnAuthURL: func(u, instructions string) {
+			fmt.Printf("\nOpen this URL in your browser to authenticate:\n  %s\n\n%s\n", u, instructions)
+		},
+		OnDeviceCode: func(p oauth.DeviceCodePrompt) {
+			fmt.Printf("\nOpen %s in your browser and enter code:\n\n  %s\n\nWaiting for authorization...\n", p.VerificationURI, p.UserCode)
+		},
+		OnProgress: func(msg string) {
+			fmt.Println(msg)
+		},
+		PromptManualInput: func(pCtx context.Context, message, _ string) (string, error) {
+			stat, sErr := os.Stdin.Stat()
+			if sErr != nil || (stat.Mode()&os.ModeCharDevice) == 0 {
+				<-pCtx.Done()
+				return "", pCtx.Err()
+			}
+			type lineRes struct {
+				line string
+				err  error
+			}
+			ch := make(chan lineRes, 1)
+			go func() {
+				reader := bufio.NewReader(os.Stdin)
+				line, rErr := reader.ReadString('\n')
+				ch <- lineRes{line: strings.TrimSpace(line), err: rErr}
+			}()
+			_ = message
+			select {
+			case <-pCtx.Done():
+				return "", pCtx.Err()
+			case res := <-ch:
+				return res.line, res.err
+			}
+		},
+	}
+
+	switch prov {
+	case "openai", "chatgpt":
+		cred, lErr := oauth.LoginOpenAIChatGPT(ctx, interaction, oauth.OpenAIChatGPTOptions{AgentDir: agentDir})
+		if lErr != nil {
+			fmt.Fprintln(os.Stderr, lErr)
+			return 1
+		}
+		if err := store.Set(oauth.OpenAIProviderID, cred); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Printf("Authenticated OpenAI (Sign in with ChatGPT) and saved credentials to %s.\n", authPath)
+		return 0
+
+	case "openai-codex", "codex":
+		cred, lErr := oauth.LoginOpenAICodexBrowser(ctx, interaction, oauth.OpenAICodexOptions{})
+		if lErr != nil {
+			fmt.Fprintln(os.Stderr, lErr)
+			return 1
+		}
+		if err := store.Set(oauth.OpenAICodexProviderID, cred); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Printf("Authenticated OpenAI Codex and saved credentials to %s.\n", authPath)
+		return 0
+
+	case "openai-codex-device", "codex-device":
+		cred, lErr := oauth.LoginOpenAICodexDeviceCode(ctx, interaction, oauth.OpenAICodexOptions{})
+		if lErr != nil {
+			fmt.Fprintln(os.Stderr, lErr)
+			return 1
+		}
+		if err := store.Set(oauth.OpenAICodexProviderID, cred); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Printf("Authenticated OpenAI Codex (device code) and saved credentials to %s.\n", authPath)
+		return 0
+
+	case "antigravity", "agy":
+		fmt.Println("Delegating Google authentication strictly to official `agy acp --login`...")
+		lErr := acp.Login(ctx, acp.AuthOptions{
+			ProfileDir: os.Getenv("PI_ACP_PROFILE_DIR"),
+			OnAuthURL: func(u string) {
+				fmt.Printf("\nComplete Google sign-in in your browser:\n  %s\n\n", u)
+			},
+			OnOutput: func(line string) {
+				fmt.Println(line)
+			},
+		})
+		if lErr != nil {
+			fmt.Fprintln(os.Stderr, lErr)
+			return 1
+		}
+		fmt.Println("Google Antigravity (`agy acp --login`) sign-in completed.")
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "Unsupported --login provider %q (supported: openai, openai-codex, openai-codex-device, antigravity)\n", parsed.loginProvider)
+		return 1
+	}
 }

@@ -15,7 +15,9 @@ import (
 
 	"pi-go/pkg/agent"
 	"pi-go/pkg/ai"
+	"pi-go/pkg/ai/acp"
 	"pi-go/pkg/ai/deepseek"
+	"pi-go/pkg/ai/oauth"
 	"pi-go/pkg/ai/openai"
 	"pi-go/pkg/codemode"
 	"pi-go/pkg/compaction"
@@ -363,11 +365,15 @@ type Options struct {
 	Env                       map[string]string
 }
 
-// DefaultRegistry returns a fresh Registry with built-in OpenAI-Completions driver and DeepSeek provider registered.
+// DefaultRegistry returns a fresh Registry with built-in drivers ("openai-completions",
+// "openai-responses", "openai-codex-responses", "antigravity-acp"), built-in providers
+// ("deepseek", "openai", "openai-codex", "antigravity"), and official OAuth token refreshers registered.
 func DefaultRegistry() *ai.Registry {
+	oauth.RegisterRefreshers()
 	reg := ai.NewRegistry()
-	reg.RegisterAPIDriver(openai.New())
 	deepseek.Register(reg)
+	openai.RegisterAll(reg)
+	acp.Register(reg)
 	return reg
 }
 
@@ -481,6 +487,9 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 	loadAuthJSONIntoEnv(agentDir, reg, env)
 	for k, v := range opts.Env {
 		env[k] = v
+	}
+	if env["PI_ACP_CWD"] == "" && cwd != "" {
+		env["PI_ACP_CWD"] = cwd
 	}
 
 	userSettings := LoadUserSettings(agentDir, cwd)
@@ -2672,6 +2681,14 @@ func (rt *SessionRuntime) Close() error {
 	}
 	if rt.mcpMgr != nil {
 		_ = rt.mcpMgr.Close()
+	}
+	if rt.registry != nil {
+		if rt.sessionMgr != nil {
+			rt.registry.CloseSession(rt.sessionMgr.SessionID())
+		}
+		if rt.opts.Registry == nil {
+			_ = rt.registry.Close()
+		}
 	}
 	return nil
 }
