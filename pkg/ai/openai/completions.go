@@ -13,12 +13,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
-	"sync/atomic"
-	"time"
 
 	"pi-go/pkg/ai"
 )
@@ -26,58 +23,37 @@ import (
 // DriverName is the canonical API identifier.
 const DriverName = "openai-completions"
 
+// Endpoint adapts an OpenAI-family driver to a host with its own URL or auth conventions.
+// The zero value is a plain OpenAI-compatible endpoint.
+type Endpoint struct {
+	// API overrides the driver's registered API name.
+	API string
+	// URL builds the request URL from the model instead of appending a path to its BaseURL.
+	URL func(model ai.Model, env map[string]string) (string, error)
+	// KeyHeader carries the bare API key in place of "Authorization: Bearer".
+	KeyHeader string
+}
+
 // Driver implements ai.APIDriver for OpenAI Chat Completions SSE endpoints.
 type Driver struct {
 	Client    *http.Client
 	UserAgent string
-}
-
-const defaultSSEIdleTimeout = 90 * time.Second
-
-func newDefaultHTTPClient() *http.Client {
-	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   15 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		ResponseHeaderTimeout: 90 * time.Second,
-	}
-	return &http.Client{Transport: transport}
+	Endpoint  Endpoint
 }
 
 // DefaultUserAgent is sent on outgoing OpenAI-family HTTP requests.
-const DefaultUserAgent = "pi-go/1.9.2"
+const DefaultUserAgent = ai.UserAgent
 
 // New creates a new OpenAI Chat Completions driver with production-hardened transport timeouts.
 func New() *Driver {
 	return &Driver{
-		Client:    newDefaultHTTPClient(),
+		Client:    ai.NewHTTPClient(),
 		UserAgent: DefaultUserAgent,
 	}
 }
 
-type idleWatchdogReader struct {
-	r       io.Reader
-	timer   *time.Timer
-	timeout time.Duration
-}
-
-func (w *idleWatchdogReader) Read(p []byte) (int, error) {
-	n, err := w.r.Read(p)
-	if n > 0 {
-		w.timer.Reset(w.timeout)
-	}
-	return n, err
-}
-
-// API returns "openai-completions".
-func (d *Driver) API() string { return DriverName }
+// API returns "openai-completions" unless Endpoint overrides it.
+func (d *Driver) API() string { return firstNonEmpty(d.Endpoint.API, DriverName) }
 
 type resolvedCompat struct {
 	supportsStore                               bool
@@ -248,40 +224,26 @@ func (d *Driver) Stream(ctx context.Context, model ai.Model, transcript ai.Trans
 		}
 
 		endpoint := buildCompletionsURL(model.BaseURL)
-		httpClient := opts.HTTPClient
-		if httpClient == nil {
-			httpClient = d.Client
+		if d.Endpoint.URL != nil {
+			if endpoint, err = d.Endpoint.URL(model, opts.Env); err != nil {
+				failStream(err)
+				return
+			}
 		}
-		if httpClient == nil {
-			httpClient = http.DefaultClient
-		}
+		reqCtx, watchdog := ai.NewIdleWatchdog(ctx, opts.Timeout)
+		defer watchdog.Stop()
 
-		idleTimeout := opts.Timeout
-		if idleTimeout <= 0 {
-			idleTimeout = defaultSSEIdleTimeout
-		}
-		reqCtx, cancelIdle := context.WithCancel(ctx)
-		var idleTripped atomic.Bool
-		idleTimer := time.AfterFunc(idleTimeout, func() {
-			idleTripped.Store(true)
-			cancelIdle()
-		})
-		defer func() {
-			idleTimer.Stop()
-			cancelIdle()
-		}()
-
-		resp, err := d.doWithRetry(reqCtx, httpClient, endpoint, apiKey, model, opts, bodyBytes)
+		resp, err := post(reqCtx, watchdog, d.Client, d.UserAgent, endpoint, d.Endpoint.KeyHeader, apiKey, model, opts, nil, bodyBytes)
 		if err != nil {
-			if idleTripped.Load() && ctx.Err() == nil {
-				failStream(fmt.Errorf("%s stream request timed out after %s", model.Provider, idleTimeout))
+			if watchdog.Tripped() && ctx.Err() == nil {
+				failStream(fmt.Errorf("%s stream request timed out after %s", model.Provider, watchdog.Timeout()))
 				return
 			}
 			failStream(err)
 			return
 		}
 		defer resp.Body.Close()
-		idleTimer.Reset(idleTimeout)
+		watchdog.Reset(0)
 
 		startSnap := output.Clone()
 		stream.Push(ai.AssistantMessageEvent{
@@ -289,14 +251,9 @@ func (d *Driver) Stream(ctx context.Context, model ai.Model, transcript ai.Trans
 			Partial: &startSnap,
 		})
 
-		watchedBody := &idleWatchdogReader{
-			r:       resp.Body,
-			timer:   idleTimer,
-			timeout: idleTimeout,
-		}
-		if err := consumeSSEStream(reqCtx, watchedBody, model, compat, &output, stream); err != nil {
-			if idleTripped.Load() && ctx.Err() == nil {
-				failStream(fmt.Errorf("%s SSE stream idle timeout after %s", model.Provider, idleTimeout))
+		if err := consumeSSEStream(reqCtx, watchdog.Reader(resp.Body), model, compat, &output, stream); err != nil {
+			if watchdog.Tripped() && ctx.Err() == nil {
+				failStream(fmt.Errorf("%s SSE stream idle timeout after %s", model.Provider, watchdog.Timeout()))
 				return
 			}
 			failStream(err)
@@ -346,162 +303,53 @@ func buildCompletionsURL(baseURL string) string {
 	return b + "/chat/completions"
 }
 
-func (d *Driver) doWithRetry(
+// post sends body with transport retries, following the auth and header conventions shared by
+// the OpenAI-family drivers.
+func post(
 	ctx context.Context,
+	watchdog *ai.IdleWatchdog,
 	client *http.Client,
-	endpoint, apiKey string,
-	model ai.Model,
-	opts ai.StreamOptions,
-	bodyBytes []byte,
-) (*http.Response, error) {
-	return doHTTPWithRetry(ctx, client, d.UserAgent, endpoint, apiKey, model, opts, nil, bodyBytes)
-}
-
-func doHTTPWithRetry(
-	ctx context.Context,
-	client *http.Client,
-	userAgent, endpoint, apiKey string,
+	userAgent, endpoint, keyHeader, apiKey string,
 	model ai.Model,
 	opts ai.StreamOptions,
 	defaultHeaders map[string]string,
-	bodyBytes []byte,
+	body []byte,
 ) (*http.Response, error) {
-	maxRetries := opts.MaxRetries
-	if maxRetries < 0 {
-		maxRetries = 0
+	if opts.HTTPClient != nil {
+		client = opts.HTTPClient
 	}
-	maxDelay := opts.MaxRetryDelay
-	if maxDelay <= 0 {
-		maxDelay = 60 * time.Second
+	h := make(http.Header)
+	h.Set("Content-Type", "application/json")
+	h.Set("Accept", "text/event-stream")
+	if userAgent != "" {
+		h.Set("User-Agent", userAgent)
 	}
-
-	var lastErr error
-	for attempt := 0; attempt <= maxRetries; attempt++ {
-		if ctx.Err() != nil {
-			return nil, errors.New("Request was aborted")
-		}
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "text/event-stream")
-		if userAgent != "" {
-			req.Header.Set("User-Agent", userAgent)
-		}
-		for k, v := range defaultHeaders {
-			req.Header.Set(k, v)
-		}
-		if !isAuthHeaderDisabled(model) && apiKey != "" && apiKey != "unused" {
-			req.Header.Set("Authorization", "Bearer "+apiKey)
-		}
-		for k, v := range model.Headers {
-			req.Header.Set(k, v)
-		}
-		for k, v := range opts.Headers {
-			req.Header.Set(k, v)
-		}
-
-		resp, err := client.Do(req)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, errors.New("Request was aborted")
-			}
-			lastErr = fmt.Errorf("%s network error: %w", model.Provider, err)
-			if attempt < maxRetries {
-				if sleepErr := sleepCtx(ctx, backoffDuration(attempt, 0, maxDelay)); sleepErr != nil {
-					return nil, errors.New("Request was aborted")
-				}
-				continue
-			}
-			return nil, lastErr
-		}
-
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return resp, nil
-		}
-
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		resp.Body.Close()
-		formatted := formatHTTPError(model.Provider, resp.StatusCode, errBody)
-		lastErr = errors.New(formatted)
-
-		retryableStatus := resp.StatusCode == 408 || resp.StatusCode == 429 || (resp.StatusCode >= 500 && resp.StatusCode != 501)
-		if retryableStatus && attempt < maxRetries && !isTerminalQuotaError(string(errBody)) {
-			retryAfter := parseRetryAfterHeaders(resp.Header)
-			if maxDelay > 0 && retryAfter > maxDelay {
-				return nil, lastErr
-			}
-			if sleepErr := sleepCtx(ctx, backoffDuration(attempt, retryAfter, maxDelay)); sleepErr != nil {
-				return nil, errors.New("Request was aborted")
-			}
-			continue
-		}
-		return nil, lastErr
+	for k, v := range defaultHeaders {
+		h.Set(k, v)
 	}
-	return nil, lastErr
-}
-
-func isTerminalQuotaError(body string) bool {
-	low := strings.ToLower(body)
-	for _, kw := range []string{
-		"gousagelimiterror",
-		"freeusagelimiterror",
-		"monthly usage limit reached",
-		"insufficient_quota",
-		"out of budget",
-		"subscription_sharing_usage_limit_exceeded",
-	} {
-		if strings.Contains(low, kw) {
-			return true
+	if !isAuthHeaderDisabled(model) && apiKey != "" && apiKey != "unused" {
+		if keyHeader != "" {
+			h.Set(keyHeader, apiKey)
+		} else {
+			h.Set("Authorization", "Bearer "+apiKey)
 		}
 	}
-	return false
-}
-
-func parseRetryAfterHeaders(h http.Header) time.Duration {
-	if msStr := strings.TrimSpace(h.Get("retry-after-ms")); msStr != "" {
-		if ms, err := strconv.ParseFloat(msStr, 64); err == nil && ms > 0 {
-			return time.Duration(ms * float64(time.Millisecond))
-		}
+	for k, v := range model.Headers {
+		h.Set(k, v)
 	}
-	return parseRetryAfter(h.Get("Retry-After"))
-}
-
-func formatHTTPError(provider string, status int, body []byte) string {
-	trimmed := strings.TrimSpace(string(body))
-	if trimmed == "" {
-		return fmt.Sprintf("%s API error (%d): (no body)", provider, status)
+	for k, v := range opts.Headers {
+		h.Set(k, v)
 	}
-	// Extract standard {"error":{"message":"...", "code":"...", "type":"..."}} if present.
-	var parsed struct {
-		Error any    `json:"error"`
-		Msg   string `json:"message"`
-	}
-	if json.Unmarshal(body, &parsed) == nil {
-		switch e := parsed.Error.(type) {
-		case string:
-			if e != "" {
-				return fmt.Sprintf("%s API error (%d): %s", provider, status, e)
-			}
-		case map[string]any:
-			msg, _ := e["message"].(string)
-			code, _ := e["code"].(string)
-			typ, _ := e["type"].(string)
-			if msg != "" {
-				qual := firstNonEmpty(code, typ)
-				if qual != "" && !strings.Contains(msg, qual) {
-					return fmt.Sprintf("%s API error (%d) [%s]: %s", provider, status, qual, msg)
-				}
-				return fmt.Sprintf("%s API error (%d): %s", provider, status, msg)
-			}
-		}
-		if parsed.Msg != "" {
-			return fmt.Sprintf("%s API error (%d): %s", provider, status, parsed.Msg)
-		}
-	}
-	return fmt.Sprintf("%s API error (%d): %s", provider, status, trimmed)
+	return ai.StreamRequest{
+		Client:        client,
+		Provider:      model.Provider,
+		URL:           endpoint,
+		Header:        h,
+		Body:          body,
+		MaxRetries:    opts.MaxRetries,
+		MaxRetryDelay: opts.MaxRetryDelay,
+		Watchdog:      watchdog,
+	}.Do(ctx)
 }
 
 func firstNonEmpty(xs ...string) string {
@@ -511,44 +359,6 @@ func firstNonEmpty(xs ...string) string {
 		}
 	}
 	return ""
-}
-
-func parseRetryAfter(h string) time.Duration {
-	h = strings.TrimSpace(h)
-	if h == "" {
-		return 0
-	}
-	if secs, err := strconv.Atoi(h); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
-	}
-	if t, err := http.ParseTime(h); err == nil {
-		if d := time.Until(t); d > 0 {
-			return d
-		}
-	}
-	return 0
-}
-
-func backoffDuration(attempt int, retryAfter, maxDelay time.Duration) time.Duration {
-	if retryAfter > 0 {
-		return retryAfter
-	}
-	d := 500 * time.Millisecond * time.Duration(1<<min(attempt, 5))
-	if maxDelay > 0 && d > maxDelay {
-		return maxDelay
-	}
-	return d
-}
-
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
 }
 
 func buildRequestPayload(model ai.Model, transcript ai.TranscriptContext, opts ai.StreamOptions, compat resolvedCompat) (map[string]any, error) {
@@ -1043,6 +853,7 @@ type sseChunk struct {
 	Model   string     `json:"model"`
 	Usage   *rawUsage  `json:"usage"`
 	Choices []sseChoice `json:"choices"`
+	Error   any         `json:"error"`
 }
 
 type sseChoice struct {
@@ -1140,6 +951,29 @@ type activeToolCall struct {
 	partialArgs string
 }
 
+// inlineError converts the "error" value of a stream payload sent with HTTP 200 into an error,
+// or nil when there is none.
+func inlineError(provider string, v any) error {
+	if v == nil {
+		return nil
+	}
+	message, code := ai.ParseErrorObject(v)
+	if message == "" && code == "" {
+		return nil
+	}
+	if message == "" {
+		message = "provider returned an error"
+	}
+	// A numeric code is the upstream HTTP status; report it the way failed requests are.
+	if n, err := strconv.Atoi(code); err == nil && n >= 400 && n <= 599 {
+		return fmt.Errorf("%s API error (%d): %s", provider, n, message)
+	}
+	if code != "" && !strings.Contains(message, code) {
+		return fmt.Errorf("%s stream error [%s]: %s", provider, code, message)
+	}
+	return fmt.Errorf("%s stream error: %s", provider, message)
+}
+
 func consumeSSEStream(
 	ctx context.Context,
 	body io.Reader,
@@ -1155,6 +989,7 @@ func consumeSSEStream(
 	hasFinishReason := false
 	byStreamIdx := make(map[int]*activeToolCall)
 	byCallID := make(map[string]*activeToolCall)
+	rawArgsByContentIdx := make(map[int]*activeToolCall)
 
 	var streamedReasoningDetails []map[string]any
 	var streamedReasoningField string
@@ -1211,6 +1046,12 @@ func consumeSSEStream(
 		var ac *activeToolCall
 		if tc.Index != nil {
 			ac = byStreamIdx[*tc.Index]
+			// Some gateways send every parallel call at index 0; a different ID is a new call.
+			if ac != nil && tc.ID != "" {
+				if id := output.Content[ac.contentIdx].ID; id != "" && id != tc.ID {
+					ac = nil
+				}
+			}
 		}
 		if ac == nil && tc.ID != "" {
 			ac = byCallID[tc.ID]
@@ -1222,6 +1063,7 @@ func consumeSSEStream(
 		if ac == nil {
 			output.Content = append(output.Content, ai.ToolCallBlock(tc.ID, name, map[string]any{}))
 			ac = &activeToolCall{contentIdx: len(output.Content) - 1}
+			rawArgsByContentIdx[ac.contentIdx] = ac
 			if tc.Index != nil {
 				byStreamIdx[*tc.Index] = ac
 			}
@@ -1252,6 +1094,8 @@ func consumeSSEStream(
 	}
 
 	var dataLines []string
+	sawData := false
+	var plainBody strings.Builder // a JSON error body sent instead of an event stream
 	processEvent := func() (bool, error) {
 		if len(dataLines) == 0 {
 			return false, nil
@@ -1268,16 +1112,17 @@ func consumeSSEStream(
 
 		var chunk sseChunk
 		if err := json.Unmarshal([]byte(trimmed), &chunk); err != nil {
-			// Check for inline error payload in SSE stream
-			var inlineErr struct {
-				Error struct {
-					Message string `json:"message"`
-				} `json:"error"`
+			// The chunk may be malformed because it is an error payload.
+			var inline struct {
+				Error any `json:"error"`
 			}
-			if json.Unmarshal([]byte(trimmed), &inlineErr) == nil && inlineErr.Error.Message != "" {
-				return false, errors.New(inlineErr.Error.Message)
+			if json.Unmarshal([]byte(trimmed), &inline) == nil {
+				return false, inlineError(model.Provider, inline.Error)
 			}
 			return false, nil
+		}
+		if err := inlineError(model.Provider, chunk.Error); err != nil {
+			return false, err
 		}
 
 		if output.ResponseID == "" && chunk.ID != "" {
@@ -1400,10 +1245,16 @@ func consumeSSEStream(
 					val = val[1:]
 				}
 				dataLines = append(dataLines, val)
+				sawData = true
+			} else if !sawData && plainBody.Len() < 64*1024 {
+				plainBody.WriteString(line)
 			}
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				if !sawData && strings.HasPrefix(strings.TrimSpace(plainBody.String()), "{") {
+					dataLines = []string{plainBody.String()}
+				}
 				if _, procErr := processEvent(); procErr != nil {
 					applyStreamedReplayData()
 					return procErr
@@ -1419,14 +1270,6 @@ func consumeSSEStream(
 	}
 
 	// Finalize all blocks in content order.
-	rawArgsByContentIdx := make(map[int]string)
-	for _, ac := range byStreamIdx {
-		rawArgsByContentIdx[ac.contentIdx] = ac.partialArgs
-	}
-	for _, ac := range byCallID {
-		rawArgsByContentIdx[ac.contentIdx] = ac.partialArgs
-	}
-
 	for idx := range output.Content {
 		b := &output.Content[idx]
 		switch b.Type {
@@ -1448,7 +1291,10 @@ func consumeSSEStream(
 				Partial:      &snap,
 			})
 		case ai.ContentToolCall:
-			rawArgs := rawArgsByContentIdx[idx]
+			rawArgs := ""
+			if ac := rawArgsByContentIdx[idx]; ac != nil {
+				rawArgs = ac.partialArgs
+			}
 			args, argsErr := ai.ParseToolCallArguments(rawArgs)
 			b.Arguments = args
 			b.ArgumentsError = argsErr

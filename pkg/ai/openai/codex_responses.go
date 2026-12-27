@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"sync/atomic"
-	"time"
 
 	"pi-go/pkg/ai"
 	"pi-go/pkg/ai/oauth"
@@ -27,7 +25,7 @@ type CodexResponsesDriver struct {
 // NewCodexResponses creates a new OpenAI Codex Responses SSE driver.
 func NewCodexResponses() *CodexResponsesDriver {
 	return &CodexResponsesDriver{
-		Client:    newDefaultHTTPClient(),
+		Client:    ai.NewHTTPClient(),
 		UserAgent: DefaultUserAgent,
 	}
 }
@@ -137,40 +135,20 @@ func (d *CodexResponsesDriver) Stream(ctx context.Context, model ai.Model, trans
 		}
 
 		endpoint := resolveCodexURL(model.BaseURL)
-		httpClient := opts.HTTPClient
-		if httpClient == nil {
-			httpClient = d.Client
-		}
-		if httpClient == nil {
-			httpClient = http.DefaultClient
-		}
+		reqCtx, watchdog := ai.NewIdleWatchdog(ctx, opts.Timeout)
+		defer watchdog.Stop()
 
-		idleTimeout := opts.Timeout
-		if idleTimeout <= 0 {
-			idleTimeout = defaultSSEIdleTimeout
-		}
-		reqCtx, cancelIdle := context.WithCancel(ctx)
-		var idleTripped atomic.Bool
-		idleTimer := time.AfterFunc(idleTimeout, func() {
-			idleTripped.Store(true)
-			cancelIdle()
-		})
-		defer func() {
-			idleTimer.Stop()
-			cancelIdle()
-		}()
-
-		resp, err := doHTTPWithRetry(reqCtx, httpClient, d.UserAgent, endpoint, apiKey, model, opts, defaultHeaders, bodyBytes)
+		resp, err := post(reqCtx, watchdog, d.Client, d.UserAgent, endpoint, "", apiKey, model, opts, defaultHeaders, bodyBytes)
 		if err != nil {
-			if idleTripped.Load() && ctx.Err() == nil {
-				failStream(fmt.Errorf("%s stream request timed out after %s", model.Provider, idleTimeout))
+			if watchdog.Tripped() && ctx.Err() == nil {
+				failStream(fmt.Errorf("%s stream request timed out after %s", model.Provider, watchdog.Timeout()))
 				return
 			}
 			failStream(err)
 			return
 		}
 		defer resp.Body.Close()
-		idleTimer.Reset(idleTimeout)
+		watchdog.Reset(0)
 
 		startSnap := output.Clone()
 		stream.Push(ai.AssistantMessageEvent{
@@ -178,14 +156,9 @@ func (d *CodexResponsesDriver) Stream(ctx context.Context, model ai.Model, trans
 			Partial: &startSnap,
 		})
 
-		watchedBody := &idleWatchdogReader{
-			r:       resp.Body,
-			timer:   idleTimer,
-			timeout: idleTimeout,
-		}
-		if err := processResponsesSSE(reqCtx, watchedBody, model, opts.ServiceTier, true, &output, stream); err != nil {
-			if idleTripped.Load() && ctx.Err() == nil {
-				failStream(fmt.Errorf("%s SSE stream idle timeout after %s", model.Provider, idleTimeout))
+		if err := processResponsesSSE(reqCtx, watchdog.Reader(resp.Body), model, opts.ServiceTier, true, &output, stream); err != nil {
+			if watchdog.Tripped() && ctx.Err() == nil {
+				failStream(fmt.Errorf("%s SSE stream idle timeout after %s", model.Provider, watchdog.Timeout()))
 				return
 			}
 			failStream(err)

@@ -1,13 +1,14 @@
 package ai
 
 import (
+	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"regexp"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -37,9 +38,12 @@ type Provider struct {
 	StaticKey  string            // Optional literal/resolved key from models.json
 	AuthHeader *bool             // When false, omits Authorization: Bearer and treats auth as configured
 	Headers    map[string]string // Optional provider-level headers
-	Models     []Model
-	ResolveKey func(env map[string]string) string
-	HasAuth    func(env map[string]string) bool // Optional non-key auth probe (e.g. official agy acp CLI sign-in)
+	// SessionHeader optionally names a header that carries the session ID, for providers that
+	// route by conversation. A random ID is sent when the caller has none.
+	SessionHeader string
+	Models        []Model
+	ResolveKey    func(env map[string]string) string
+	HasAuth       func(env map[string]string) bool // Optional non-key auth probe (e.g. official agy acp CLI sign-in)
 }
 
 // APIKey resolves the API key for this provider from opts, env map, or os.Getenv.
@@ -73,7 +77,7 @@ func lookupEnv(key string, env map[string]string) string {
 }
 
 // ResolveConfigValue resolves Pi config values:
-// - "!command" executes a shell command and trims stdout
+// - "!command" executes a shell command and trims stdout (5s limit, briefly cached)
 // - "${VAR}" expands environment variables inline
 // - "UPPER_SNAKE_NAME" checks env first, else returns literal value.
 func ResolveConfigValue(raw string, env map[string]string) string {
@@ -81,31 +85,7 @@ func ResolveConfigValue(raw string, env map[string]string) string {
 		return ""
 	}
 	if strings.HasPrefix(raw, "!") && len(raw) > 1 {
-		command := raw[1:]
-		var cmd *exec.Cmd
-		extraEnv := make([]string, 0, len(env)+1)
-		for k, v := range env {
-			extraEnv = append(extraEnv, k+"="+v)
-		}
-		if runtime.GOOS == "windows" {
-			if bashPath, err := exec.LookPath("bash.exe"); err == nil && !strings.Contains(strings.ToLower(bashPath), `\windowsapps\`) {
-				const runner = `: "${PI_BASH_COMMAND?pi: the command was not passed in PI_BASH_COMMAND}"; eval -- "unset PI_BASH_COMMAND; $PI_BASH_COMMAND"`
-				cmd = exec.Command(bashPath, "-c", runner)
-				extraEnv = append(extraEnv, "PI_BASH_COMMAND="+command)
-			} else {
-				cmd = exec.Command("cmd.exe", "/d", "/s", "/c", command)
-			}
-		} else {
-			cmd = exec.Command("sh", "-c", command)
-		}
-		if len(extraEnv) > 0 {
-			cmd.Env = append(os.Environ(), extraEnv...)
-		}
-		out, err := cmd.Output()
-		if err == nil {
-			return strings.TrimSpace(string(out))
-		}
-		return ""
+		return resolveCommandValue(raw[1:], env)
 	}
 	if strings.Contains(raw, "${") {
 		return ExpandEnvPlaceholders(raw, env)
@@ -162,6 +142,7 @@ type Registry struct {
 	order         []string
 	authStorage   *AuthStorage
 	virtualModels map[string][]VirtualModelDefinition
+	oauthOrigins  map[string][]string // extra origins allowed by AllowOAuthOrigin
 }
 
 // NewRegistry creates an empty Registry.
@@ -203,6 +184,12 @@ func (r *Registry) Clone() *Registry {
 	}
 	for prov, defs := range r.virtualModels {
 		cp.virtualModels[prov] = append([]VirtualModelDefinition(nil), defs...)
+	}
+	if len(r.oauthOrigins) > 0 {
+		cp.oauthOrigins = make(map[string][]string, len(r.oauthOrigins))
+		for id, origins := range r.oauthOrigins {
+			cp.oauthOrigins[id] = slices.Clone(origins)
+		}
 	}
 	return cp
 }
@@ -521,6 +508,25 @@ func (r *Registry) ResolveAPIKey(providerID, explicit string, env map[string]str
 	return r.resolveKeyLocked(providerID, explicit, env)
 }
 
+// errorStream returns a finished stream carrying a single error event.
+func errorStream(model Model, message string) *EventStream {
+	s := NewEventStream(4)
+	errMsg := Message{
+		Role:            RoleAssistant,
+		Content:         []ContentBlock{},
+		ContentIsBlocks: true,
+		API:             model.API,
+		Provider:        model.Provider,
+		Model:           model.ID,
+		StopReason:      StopError,
+		ErrorMessage:    message,
+		Timestamp:       NowMillis(),
+	}
+	s.Push(AssistantMessageEvent{Type: AssistantEventError, Reason: StopError, Error: &errMsg})
+	s.End(&errMsg)
+	return s
+}
+
 // Stream dispatches a model stream request through the registered APIDriver (routing virtual models if needed).
 func (r *Registry) Stream(ctx context.Context, model Model, transcript TranscriptContext, opts StreamOptions) *EventStream {
 	origProvider := model.Provider
@@ -528,21 +534,7 @@ func (r *Registry) Stream(ctx context.Context, model Model, transcript Transcrip
 	if wasVirtual {
 		vm, hasVM := r.VirtualModel(model.Provider, model.ID)
 		if !hasVM || vm.Route == nil {
-			s := NewEventStream(4)
-			errMsg := Message{
-				Role:            RoleAssistant,
-				Content:         []ContentBlock{},
-				ContentIsBlocks: true,
-				API:             model.API,
-				Provider:        model.Provider,
-				Model:           model.ID,
-				StopReason:      StopError,
-				ErrorMessage:    fmt.Sprintf("Virtual model %s/%s has no registered router", model.Provider, model.ID),
-				Timestamp:       NowMillis(),
-			}
-			s.Push(AssistantMessageEvent{Type: AssistantEventError, Reason: StopError, Error: &errMsg})
-			s.End(&errMsg)
-			return s
+			return errorStream(model, fmt.Sprintf("Virtual model %s/%s has no registered router", model.Provider, model.ID))
 		}
 		routed, err := vm.Route(ctx, ModelRouteRequest{
 			Model:         model,
@@ -551,21 +543,7 @@ func (r *Registry) Stream(ctx context.Context, model Model, transcript Transcrip
 			Messages:      transcript.Messages,
 		})
 		if err != nil {
-			s := NewEventStream(4)
-			errMsg := Message{
-				Role:            RoleAssistant,
-				Content:         []ContentBlock{},
-				ContentIsBlocks: true,
-				API:             model.API,
-				Provider:        model.Provider,
-				Model:           model.ID,
-				StopReason:      StopError,
-				ErrorMessage:    err.Error(),
-				Timestamp:       NowMillis(),
-			}
-			s.Push(AssistantMessageEvent{Type: AssistantEventError, Reason: StopError, Error: &errMsg})
-			s.End(&errMsg)
-			return s
+			return errorStream(model, err.Error())
 		}
 		model = routed.Model
 		if routed.ThinkingLevel != "" {
@@ -586,56 +564,60 @@ func (r *Registry) Stream(ctx context.Context, model Model, transcript Transcrip
 		provCopy = &cp
 	}
 	authStore := r.authStorage
+	allowedOrigins := r.oauthOrigins
 	r.mu.RUnlock()
 
 	if !ok {
-		s := NewEventStream(4)
-		errMsg := Message{
-			Role:            RoleAssistant,
-			Content:         []ContentBlock{},
-			ContentIsBlocks: true,
-			API:             model.API,
-			Provider:        model.Provider,
-			Model:           model.ID,
-			StopReason:      StopError,
-			ErrorMessage:    fmt.Sprintf("No API driver registered for %q", model.API),
-			Timestamp:       NowMillis(),
-		}
-		s.Push(AssistantMessageEvent{Type: AssistantEventError, Reason: StopError, Error: &errMsg})
-		s.End(&errMsg)
-		return s
+		return errorStream(model, fmt.Sprintf("No API driver registered for %q", model.API))
+	}
+	if model.BaseURL == "" && provCopy != nil {
+		model.BaseURL = provCopy.BaseURL
 	}
 
+	// Callers often resolve the key first and pass it in. A stored OAuth token arriving that
+	// way gets the same origin check and refresh handling as one resolved here.
+	if owner, owned := authStore.ownsOAuthToken(opts.APIKey); owned {
+		if owner != model.Provider {
+			if !oauthOriginAllowed(owner, model.BaseURL, allowedOrigins[owner]) {
+				return errorStream(model, oauthOriginError(owner, model.BaseURL).Error())
+			}
+		} else {
+			opts.APIKey = ""
+		}
+	}
+
+	usingOAuth := false
 	if opts.APIKey == "" {
 		resolvedKey := ""
 		if authStore != nil {
-			key, hasStored, refreshErr := authStore.ResolveOrRefreshKey(ctx, model.Provider, opts.Env)
-			if refreshErr != nil {
-				// If an ambient env or StaticKey fallback exists, allow it; otherwise surface the refresh failure cleanly.
-				fallbackKey := ""
+			stored, hasOAuth := authStore.Read(model.Provider, opts.Env)
+			hasOAuth = hasOAuth && stored.Type == CredentialOAuth
+			if hasOAuth && !oauthOriginAllowed(model.Provider, model.BaseURL, allowedOrigins[model.Provider]) {
+				// The endpoint was overridden: only a key configured for it may be used.
 				if provCopy != nil {
-					fallbackKey = provCopy.APIKey("", opts.Env)
+					resolvedKey = provCopy.APIKey("", opts.Env)
 				}
-				if fallbackKey == "" {
-					s := NewEventStream(4)
-					errMsg := Message{
-						Role:            RoleAssistant,
-						Content:         []ContentBlock{},
-						ContentIsBlocks: true,
-						API:             model.API,
-						Provider:        model.Provider,
-						Model:           model.ID,
-						StopReason:      StopError,
-						ErrorMessage:    fmt.Sprintf("OAuth token refresh failed for %s: %v", model.Provider, refreshErr),
-						Timestamp:       NowMillis(),
+				if resolvedKey == "" {
+					return errorStream(model, oauthOriginError(model.Provider, model.BaseURL).Error())
+				}
+			} else {
+				key, hasStored, refreshErr := authStore.ResolveOrRefreshKey(ctx, model.Provider, opts.Env)
+				if refreshErr != nil {
+					// If an ambient env or StaticKey fallback exists, allow it; otherwise surface the refresh failure cleanly.
+					if provCopy != nil {
+						resolvedKey = provCopy.APIKey("", opts.Env)
 					}
-					s.Push(AssistantMessageEvent{Type: AssistantEventError, Reason: StopError, Error: &errMsg})
-					s.End(&errMsg)
-					return s
+					if resolvedKey == "" {
+						return errorStream(model, fmt.Sprintf("OAuth token refresh failed for %s: %v", model.Provider, refreshErr))
+					}
+				} else if hasStored {
+					resolvedKey = key
+					owner, owned := authStore.ownsOAuthToken(key)
+					usingOAuth = owned && owner == model.Provider
+					if usingOAuth && !oauthOriginAllowed(owner, model.BaseURL, allowedOrigins[owner]) {
+						return errorStream(model, oauthOriginError(owner, model.BaseURL).Error())
+					}
 				}
-				resolvedKey = fallbackKey
-			} else if hasStored {
-				resolvedKey = key
 			}
 		}
 		if resolvedKey == "" && provCopy != nil {
@@ -657,8 +639,73 @@ func (r *Registry) Stream(ctx context.Context, model Model, transcript Transcrip
 			}
 			opts.Headers = merged
 		}
+		if h := provCopy.SessionHeader; h != "" {
+			id := strings.TrimSpace(opts.SessionID)
+			if id == "" {
+				id = rand.Text()
+			}
+			merged := map[string]string{h: id}
+			for k, v := range opts.Headers {
+				merged[k] = v
+			}
+			opts.Headers = merged
+		}
+	}
+	if usingOAuth {
+		return streamWithOAuthRetry(ctx, driver, authStore, model, transcript, opts)
 	}
 	return driver.Stream(ctx, model, transcript, opts)
+}
+
+// streamWithOAuthRetry runs one request with a stored OAuth token. If the server answers 401
+// before any content, it refreshes the token and retries exactly once.
+func streamWithOAuthRetry(ctx context.Context, driver APIDriver, store *AuthStorage, model Model, transcript TranscriptContext, opts StreamOptions) *EventStream {
+	out := NewEventStream(0)
+	go func() {
+		first := driver.Stream(ctx, model, transcript, opts)
+		var held []AssistantMessageEvent
+		committed := false
+		for ev := range first.Events() {
+			if !committed && (ev.Type == AssistantEventStart || ev.Type == AssistantEventError) {
+				held = append(held, ev)
+				continue
+			}
+			committed = true
+			for _, h := range held {
+				out.Push(h)
+			}
+			held = nil
+			out.Push(ev)
+		}
+		result := first.Result()
+		if !committed && result.StopReason == StopError && isUnauthorizedError(result.ErrorMessage) && ctx.Err() == nil {
+			key, _, err := store.refreshRejected(ctx, model.Provider, opts.APIKey)
+			if err == nil && key != "" && key != opts.APIKey {
+				retry := opts
+				retry.APIKey = key
+				second := driver.Stream(ctx, model, transcript, retry)
+				for ev := range second.Events() {
+					out.Push(ev)
+				}
+				final := second.Result()
+				out.End(&final)
+				return
+			}
+			if err != nil {
+				result.ErrorMessage += fmt.Sprintf(" (token refresh also failed: %v)", err)
+				for i := range held {
+					if held[i].Type == AssistantEventError {
+						held[i].Error = &result
+					}
+				}
+			}
+		}
+		for _, h := range held {
+			out.Push(h)
+		}
+		out.End(&result)
+	}()
+	return out
 }
 
 // MergeCompat merges base and override Compat structs field-by-field (override wins on non-nil/non-empty).
@@ -905,11 +952,11 @@ type modelsJSONFile struct {
 			Rank             *int              `json:"rank"`
 			API              string            `json:"api"`
 			BaseURL          string            `json:"baseUrl"`
-			Reasoning        bool              `json:"reasoning"`
+			Reasoning        *bool             `json:"reasoning"`
 			ThinkingLevelMap map[string]any    `json:"thinkingLevelMap"`
 			ReasoningEfforts json.RawMessage   `json:"reasoningEfforts"`
 			Input            []string          `json:"input"`
-			Cost             ModelCost         `json:"cost"`
+			Cost             *ModelCost        `json:"cost"`
 			ContextWindow    int               `json:"contextWindow"`
 			MaxTokens        int               `json:"maxTokens"`
 			Headers          map[string]string `json:"headers"`
@@ -1065,6 +1112,7 @@ func (r *Registry) LoadModelsJSON(path string) error {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	var problems []error
 	for _, id := range ids {
 		cfg := parsed.Providers[id]
 		existing, hasExisting := r.Provider(id)
@@ -1102,21 +1150,31 @@ func (r *Registry) LoadModelsJSON(path string) error {
 			customModels := make([]Model, 0, len(cfg.Models))
 			for _, cm := range cfg.Models {
 				prev, hasPrev := existingByID[cm.ID]
+				// Settings left out come from the built-in model being overridden, else from
+				// what is known about the model ID.
+				known := prev
+				if !hasPrev {
+					known = Model{ID: cm.ID}
+					FillModelDefaults(&known)
+				}
 				ctxWin := cm.ContextWindow
 				if ctxWin <= 0 {
-					if hasPrev && prev.ContextWindow > 0 {
-						ctxWin = prev.ContextWindow
-					} else {
-						ctxWin = 128000
-					}
+					ctxWin = known.ContextWindow
+				}
+				if ctxWin <= 0 {
+					ctxWin = defaultContextWindow
 				}
 				maxTok := cm.MaxTokens
 				if maxTok <= 0 {
-					if hasPrev && prev.MaxTokens > 0 {
-						maxTok = prev.MaxTokens
-					} else {
-						maxTok = 16384
-					}
+					maxTok = min(cmp.Or(known.MaxTokens, defaultMaxTokens), ctxWin)
+				}
+				input := cm.Input
+				if len(input) == 0 {
+					input = known.Input
+				}
+				cost := known.Cost
+				if cm.Cost != nil {
+					cost = *cm.Cost
 				}
 				mAPI := cm.API
 				if mAPI == "" {
@@ -1149,7 +1207,14 @@ func (r *Registry) LoadModelsJSON(path string) error {
 				}
 				effMap := parseReasoningEfforts(cm.ReasoningEfforts)
 				tMap := mergeThinkingMap(mergeThinkingMap(baseMap, effMap), cm.ThinkingLevelMap)
-				reasoning := cm.Reasoning || len(effMap) > 0
+				reasoning := known.Reasoning
+				if cm.Reasoning != nil {
+					reasoning = *cm.Reasoning
+				}
+				reasoning = reasoning || len(effMap) > 0
+				if !hasPrev && reasoning && len(tMap) == 0 {
+					tMap = known.ThinkingLevelMap
+				}
 
 				label := cm.Label
 				if label == "" && hasPrev {
@@ -1172,8 +1237,8 @@ func (r *Registry) LoadModelsJSON(path string) error {
 					BaseURL:          mBase,
 					Reasoning:        reasoning,
 					ThinkingLevelMap: tMap,
-					Input:            cm.Input,
-					Cost:             cm.Cost,
+					Input:            input,
+					Cost:             cost,
 					ContextWindow:    ctxWin,
 					MaxTokens:        maxTok,
 					Headers:          cm.Headers,
@@ -1254,7 +1319,7 @@ func (r *Registry) LoadModelsJSON(path string) error {
 			HasAuth:    hasAuthFn,
 		})
 	}
-	return nil
+	return errors.Join(problems...)
 }
 
 // CustomProviderOptions configures a custom OpenAI-compatible provider ("openai-responses" or "openai-completions").
@@ -1269,6 +1334,9 @@ type CustomProviderOptions struct {
 	Headers    map[string]string
 	Compat     *Compat
 	Models     []Model
+	// LiteralModels uses Models exactly as given. Otherwise unset fields, including a false
+	// Reasoning, are filled in from what is known about each model ID.
+	LiteralModels bool
 }
 
 // NewCustomProvider constructs a Provider for a custom OpenAI Responses or Chat Completions endpoint,
@@ -1297,11 +1365,14 @@ func NewCustomProvider(opts CustomProviderOptions) Provider {
 		if m.BaseURL == "" {
 			m.BaseURL = opts.BaseURL
 		}
+		if !opts.LiteralModels {
+			FillModelDefaults(&m)
+		}
 		if m.ContextWindow <= 0 {
-			m.ContextWindow = 128_000
+			m.ContextWindow = defaultContextWindow
 		}
 		if m.MaxTokens <= 0 {
-			m.MaxTokens = 16_384
+			m.MaxTokens = min(defaultMaxTokens, m.ContextWindow)
 		}
 		m.Compat = MergeCompat(baseCompat, m.Compat)
 		models[i] = m

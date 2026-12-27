@@ -10,9 +10,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
-	"sync/atomic"
-	"time"
 
 	"pi-go/pkg/ai"
 )
@@ -38,18 +37,19 @@ var openAIToolCallProviders = map[string]bool{
 type ResponsesDriver struct {
 	Client    *http.Client
 	UserAgent string
+	Endpoint  Endpoint
 }
 
 // NewResponses creates a new OpenAI Responses driver with production-hardened transport timeouts.
 func NewResponses() *ResponsesDriver {
 	return &ResponsesDriver{
-		Client:    newDefaultHTTPClient(),
+		Client:    ai.NewHTTPClient(),
 		UserAgent: DefaultUserAgent,
 	}
 }
 
-// API returns "openai-responses".
-func (d *ResponsesDriver) API() string { return ResponsesDriverName }
+// API returns "openai-responses" unless Endpoint overrides it.
+func (d *ResponsesDriver) API() string { return firstNonEmpty(d.Endpoint.API, ResponsesDriverName) }
 
 type resolvedResponsesCompat struct {
 	supportsStore                   bool
@@ -247,40 +247,26 @@ func (d *ResponsesDriver) Stream(ctx context.Context, model ai.Model, transcript
 		}
 
 		endpoint := buildResponsesURL(model.BaseURL)
-		httpClient := opts.HTTPClient
-		if httpClient == nil {
-			httpClient = d.Client
+		if d.Endpoint.URL != nil {
+			if endpoint, err = d.Endpoint.URL(model, opts.Env); err != nil {
+				failStream(err)
+				return
+			}
 		}
-		if httpClient == nil {
-			httpClient = http.DefaultClient
-		}
+		reqCtx, watchdog := ai.NewIdleWatchdog(ctx, opts.Timeout)
+		defer watchdog.Stop()
 
-		idleTimeout := opts.Timeout
-		if idleTimeout <= 0 {
-			idleTimeout = defaultSSEIdleTimeout
-		}
-		reqCtx, cancelIdle := context.WithCancel(ctx)
-		var idleTripped atomic.Bool
-		idleTimer := time.AfterFunc(idleTimeout, func() {
-			idleTripped.Store(true)
-			cancelIdle()
-		})
-		defer func() {
-			idleTimer.Stop()
-			cancelIdle()
-		}()
-
-		resp, err := doHTTPWithRetry(reqCtx, httpClient, d.UserAgent, endpoint, apiKey, model, opts, affinityHeaders, bodyBytes)
+		resp, err := post(reqCtx, watchdog, d.Client, d.UserAgent, endpoint, d.Endpoint.KeyHeader, apiKey, model, opts, affinityHeaders, bodyBytes)
 		if err != nil {
-			if idleTripped.Load() && ctx.Err() == nil {
-				failStream(fmt.Errorf("%s stream request timed out after %s", model.Provider, idleTimeout))
+			if watchdog.Tripped() && ctx.Err() == nil {
+				failStream(fmt.Errorf("%s stream request timed out after %s", model.Provider, watchdog.Timeout()))
 				return
 			}
 			failStream(err)
 			return
 		}
 		defer resp.Body.Close()
-		idleTimer.Reset(idleTimeout)
+		watchdog.Reset(0)
 
 		startSnap := output.Clone()
 		stream.Push(ai.AssistantMessageEvent{
@@ -288,14 +274,9 @@ func (d *ResponsesDriver) Stream(ctx context.Context, model ai.Model, transcript
 			Partial: &startSnap,
 		})
 
-		watchedBody := &idleWatchdogReader{
-			r:       resp.Body,
-			timer:   idleTimer,
-			timeout: idleTimeout,
-		}
-		if err := processResponsesSSE(reqCtx, watchedBody, model, opts.ServiceTier, false, &output, stream); err != nil {
-			if idleTripped.Load() && ctx.Err() == nil {
-				failStream(fmt.Errorf("%s SSE stream idle timeout after %s", model.Provider, idleTimeout))
+		if err := processResponsesSSE(reqCtx, watchdog.Reader(resp.Body), model, opts.ServiceTier, false, &output, stream); err != nil {
+			if watchdog.Tripped() && ctx.Err() == nil {
+				failStream(fmt.Errorf("%s SSE stream idle timeout after %s", model.Provider, watchdog.Timeout()))
 				return
 			}
 			failStream(err)
@@ -824,6 +805,9 @@ func convertResponsesTools(
 type responsesSlot struct {
 	kind         ai.ContentType
 	contentIndex int
+	outputIndex  int
+	itemID       string
+	callID       string
 	partialJSON  string
 	isCustomTool bool
 	finished     bool
@@ -831,12 +815,14 @@ type responsesSlot struct {
 
 type responsesSSEEvent struct {
 	Type        string          `json:"type"`
-	OutputIndex int             `json:"output_index"`
+	OutputIndex *int            `json:"output_index"` // GitHub Copilot may omit it
+	ItemID      string          `json:"item_id"`
 	Delta       string          `json:"delta"`
 	Arguments   string          `json:"arguments"`
 	Input       string          `json:"input"`
-	Code        string          `json:"code"`
+	Code        any             `json:"code"`
 	Message     string          `json:"message"`
+	Error       any             `json:"error"`
 	Item        json.RawMessage `json:"item"`
 	Response    json.RawMessage `json:"response"`
 }
@@ -870,10 +856,7 @@ type responsesTerminalWire struct {
 	IncompleteDetails *struct {
 		Reason string `json:"reason"`
 	} `json:"incomplete_details"`
-	Error *struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
+	Error any `json:"error"`
 	Usage *struct {
 		InputTokens        int `json:"input_tokens"`
 		OutputTokens       int `json:"output_tokens"`
@@ -940,6 +923,16 @@ func mapResponsesStopReason(status, incompleteReason string) (ai.StopReason, str
 	}
 }
 
+// responsesError renders an error reported inside a stream. Numeric codes are HTTP statuses and
+// are formatted like failed requests so they are classified the same way.
+func responsesError(prefix, provider, code, message string) error {
+	message = firstNonEmpty(message, "no message")
+	if n, err := strconv.Atoi(code); err == nil && n >= 400 && n <= 599 {
+		return fmt.Errorf("%s API error (%d): %s", provider, n, message)
+	}
+	return fmt.Errorf("%s%s: %s", prefix, firstNonEmpty(code, "unknown"), message)
+}
+
 func processResponsesSSE(
 	ctx context.Context,
 	r io.Reader,
@@ -957,7 +950,51 @@ func processResponsesSSE(
 	var unfinishedToolSlots []*responsesSlot
 	sawTerminal := false
 
-	createSlot := func(outputIdx int, item responsesItemWire, rawItem json.RawMessage) *responsesSlot {
+	// Without an output_index, items get made-up negative indexes and later events are matched
+	// by ID, else to the most recently opened item of the right kind.
+	nextSynthetic := -1
+	newIndex := func(ev responsesSSEEvent) int {
+		if ev.OutputIndex != nil {
+			return *ev.OutputIndex
+		}
+		nextSynthetic--
+		return nextSynthetic
+	}
+	findSlot := func(ev responsesSSEEvent, item responsesItemWire, kind ai.ContentType, custom bool) *responsesSlot {
+		if ev.OutputIndex != nil {
+			return slots[*ev.OutputIndex]
+		}
+		var latest *responsesSlot
+		for _, s := range slots {
+			if s.kind != kind || s.isCustomTool != custom {
+				continue
+			}
+			if (item.CallID != "" && s.callID == item.CallID) ||
+				(s.itemID != "" && (s.itemID == ev.ItemID || s.itemID == item.ID)) {
+				return s
+			}
+			if latest == nil || s.contentIndex > latest.contentIndex {
+				latest = s
+			}
+		}
+		if item.CallID != "" && latest != nil && latest.callID != "" {
+			return nil // a different call, never announced
+		}
+		return latest
+	}
+	forItem := func(ev responsesSSEEvent, item responsesItemWire) *responsesSlot {
+		switch item.Type {
+		case "reasoning":
+			return findSlot(ev, item, ai.ContentThinking, false)
+		case "message":
+			return findSlot(ev, item, ai.ContentText, false)
+		case "function_call", "custom_tool_call":
+			return findSlot(ev, item, ai.ContentToolCall, item.Type == "custom_tool_call")
+		}
+		return nil
+	}
+
+	openSlot := func(outputIdx int, item responsesItemWire, rawItem json.RawMessage) *responsesSlot {
 		switch item.Type {
 		case "reasoning":
 			output.Content = append(output.Content, ai.ContentBlock{
@@ -1065,6 +1102,15 @@ func processResponsesSSE(
 		return nil
 	}
 
+	createSlot := func(ev responsesSSEEvent, item responsesItemWire) *responsesSlot {
+		idx := newIndex(ev)
+		slot := openSlot(idx, item, ev.Item)
+		if slot != nil {
+			slot.outputIndex, slot.itemID, slot.callID = idx, item.ID, item.CallID
+		}
+		return slot
+	}
+
 	backfillReasoningSignatures := func(rawOutputs []json.RawMessage) {
 		for _, rawOut := range rawOutputs {
 			var item responsesItemWire
@@ -1119,11 +1165,11 @@ func processResponsesSSE(
 		case "response.output_item.added":
 			var item responsesItemWire
 			if json.Unmarshal(ev.Item, &item) == nil {
-				createSlot(ev.OutputIndex, item, ev.Item)
+				createSlot(ev, item)
 			}
 
 		case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
-			slot := slots[ev.OutputIndex]
+			slot := findSlot(ev, responsesItemWire{}, ai.ContentThinking, false)
 			if slot == nil || slot.kind != ai.ContentThinking {
 				return nil
 			}
@@ -1137,7 +1183,7 @@ func processResponsesSSE(
 			})
 
 		case "response.reasoning_summary_part.done":
-			slot := slots[ev.OutputIndex]
+			slot := findSlot(ev, responsesItemWire{}, ai.ContentThinking, false)
 			if slot == nil || slot.kind != ai.ContentThinking {
 				return nil
 			}
@@ -1151,7 +1197,7 @@ func processResponsesSSE(
 			})
 
 		case "response.output_text.delta", "response.refusal.delta":
-			slot := slots[ev.OutputIndex]
+			slot := findSlot(ev, responsesItemWire{}, ai.ContentText, false)
 			if slot == nil || slot.kind != ai.ContentText {
 				return nil
 			}
@@ -1165,7 +1211,7 @@ func processResponsesSSE(
 			})
 
 		case "response.function_call_arguments.delta":
-			slot := slots[ev.OutputIndex]
+			slot := findSlot(ev, responsesItemWire{}, ai.ContentToolCall, false)
 			if slot == nil || slot.kind != ai.ContentToolCall || slot.isCustomTool {
 				return nil
 			}
@@ -1180,7 +1226,7 @@ func processResponsesSSE(
 			})
 
 		case "response.function_call_arguments.done":
-			slot := slots[ev.OutputIndex]
+			slot := findSlot(ev, responsesItemWire{}, ai.ContentToolCall, false)
 			if slot == nil || slot.kind != ai.ContentToolCall || slot.isCustomTool {
 				return nil
 			}
@@ -1199,7 +1245,7 @@ func processResponsesSSE(
 			}
 
 		case "response.custom_tool_call_input.delta":
-			slot := slots[ev.OutputIndex]
+			slot := findSlot(ev, responsesItemWire{}, ai.ContentToolCall, true)
 			if slot == nil || slot.kind != ai.ContentToolCall || !slot.isCustomTool {
 				return nil
 			}
@@ -1214,7 +1260,7 @@ func processResponsesSSE(
 			})
 
 		case "response.custom_tool_call_input.done":
-			slot := slots[ev.OutputIndex]
+			slot := findSlot(ev, responsesItemWire{}, ai.ContentToolCall, true)
 			if slot == nil || slot.kind != ai.ContentToolCall || !slot.isCustomTool {
 				return nil
 			}
@@ -1229,9 +1275,9 @@ func processResponsesSSE(
 			if item.Type == "message" && item.Phase == "final_answer" {
 				output.StopReason = ai.StopComplete
 			}
-			slot := slots[ev.OutputIndex]
+			slot := forItem(ev, item)
 			if slot == nil {
-				slot = createSlot(ev.OutputIndex, item, ev.Item)
+				slot = createSlot(ev, item)
 			}
 			if slot == nil {
 				return nil
@@ -1269,7 +1315,7 @@ func processResponsesSSE(
 						Content:      output.Content[slot.contentIndex].Thinking,
 						Partial:      &snap,
 					})
-					delete(slots, ev.OutputIndex)
+					delete(slots, slot.outputIndex)
 				}
 
 			case "message":
@@ -1294,7 +1340,7 @@ func processResponsesSSE(
 						Content:      output.Content[slot.contentIndex].Text,
 						Partial:      &snap,
 					})
-					delete(slots, ev.OutputIndex)
+					delete(slots, slot.outputIndex)
 				}
 
 			case "function_call":
@@ -1307,17 +1353,14 @@ func processResponsesSSE(
 						rawArgs = "{}"
 					}
 					parsedArgs, argsErr := ai.ParseToolCallArguments(rawArgs)
+					output.Content[slot.contentIndex].Arguments = parsedArgs
+					// Arguments recovered from malformed JSON are for display only: the error
+					// stays set so the call is reported back instead of being run.
+					output.Content[slot.contentIndex].ArgumentsError = argsErr
 					if argsErr != "" {
-						// Match upstream parseStreamingJson lenient fallback when possible, else record ArgumentsError
-						fallback := ai.ParseStreamingJSON(rawArgs)
-						if len(fallback) > 0 {
-							output.Content[slot.contentIndex].Arguments = fallback
-						} else {
-							output.Content[slot.contentIndex].Arguments = parsedArgs
-							output.Content[slot.contentIndex].ArgumentsError = argsErr
+						if partial := ai.ParseStreamingJSON(rawArgs); len(partial) > 0 {
+							output.Content[slot.contentIndex].Arguments = partial
 						}
-					} else {
-						output.Content[slot.contentIndex].Arguments = parsedArgs
 					}
 					if item.Namespace != "" {
 						output.Content[slot.contentIndex].Namespace = item.Namespace
@@ -1331,7 +1374,7 @@ func processResponsesSSE(
 						ToolCall:     &tcCopy,
 						Partial:      &snap,
 					})
-					delete(slots, ev.OutputIndex)
+					delete(slots, slot.outputIndex)
 				}
 
 			case "custom_tool_call":
@@ -1353,7 +1396,7 @@ func processResponsesSSE(
 						ToolCall:     &tcCopy,
 						Partial:      &snap,
 					})
-					delete(slots, ev.OutputIndex)
+					delete(slots, slot.outputIndex)
 				}
 			}
 
@@ -1432,10 +1475,14 @@ func processResponsesSSE(
 			}
 
 		case "error":
-			if ev.Code != "" || ev.Message != "" {
-				return fmt.Errorf("Error Code %s: %s", ev.Code, ev.Message)
+			code, message := ai.ErrorCodeString(ev.Code), ev.Message
+			if nested, nestedCode := ai.ParseErrorObject(ev.Error); nested != "" || nestedCode != "" {
+				message, code = firstNonEmpty(message, nested), firstNonEmpty(code, nestedCode)
 			}
-			return errors.New("OpenAI Responses SSE error event")
+			if code == "" && message == "" {
+				return errors.New("OpenAI Responses SSE error event")
+			}
+			return responsesError("Error Code ", model.Provider, code, message)
 
 		case "response.failed":
 			sawTerminal = true
@@ -1443,15 +1490,8 @@ func processResponsesSSE(
 			_ = json.Unmarshal(ev.Response, &resp)
 			output.RawStopReason = resp.Status
 			if resp.Error != nil {
-				code := resp.Error.Code
-				if code == "" {
-					code = "unknown"
-				}
-				msg := resp.Error.Message
-				if msg == "" {
-					msg = "no message"
-				}
-				return fmt.Errorf("%s: %s", code, msg)
+				message, code := ai.ParseErrorObject(resp.Error)
+				return responsesError("", model.Provider, code, message)
 			}
 			if resp.IncompleteDetails != nil && resp.IncompleteDetails.Reason != "" {
 				return fmt.Errorf("incomplete: %s", resp.IncompleteDetails.Reason)

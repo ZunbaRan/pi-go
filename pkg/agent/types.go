@@ -239,7 +239,23 @@ type LoopConfig struct {
 	BeforeToolCall     func(ctx context.Context, bctx BeforeToolCallContext) *BeforeToolCallResult
 	AfterToolCall      func(ctx context.Context, actx AfterToolCallContext) *AfterToolCallResult
 	MakeToolCallCtx    func(toolCallID string, current AgentContext, model ai.Model, thinking ai.ThinkingLevel) *ToolCallContext
+
+	// DeferToolCall is asked right before a tool call is launched (before its BeforeToolCall hook)
+	// and may skip it: with skip == true the call is not executed and a skipped tool result carrying
+	// skippedOutput (or SkippedToolCallText when empty) is recorded for it, so every tool call of
+	// the assistant message still has a result and the transcript stays valid.
+	DeferToolCall func(ctx context.Context, call ai.ContentBlock) (skip bool, skippedOutput string)
+	// SkipRemainingToolsOnSteer makes sequential tool execution ask GetSteering before each tool
+	// call it has not started yet. Once steering messages are queued, that call and the rest of the
+	// batch are skipped and the steering messages are delivered right after the tool results.
+	SkipRemainingToolsOnSteer bool
+	// ToolNotFoundMessage may supply the error text for a call of a tool that is not in the model's
+	// tool set (for example one only codemode scripts reach). An empty result keeps "Tool X not found".
+	ToolNotFoundMessage func(toolName string) string
 }
+
+// SkippedToolCallText is the default output of a tool call skipped because the user queued a message.
+const SkippedToolCallText = "Skipped due to queued user message."
 
 // EventType names an AgentEvent.
 type EventType string

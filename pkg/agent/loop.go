@@ -226,6 +226,9 @@ func runLoop(ctx context.Context, currentCtx *AgentContext, newMessages *[]ai.Me
 
 			toolCalls := assistantMsg.ToolCalls()
 			var toolResults []ai.Message
+			// Steering messages a tool batch drained to skip its remaining calls: they must reach
+			// the model on the next turn, so they are never dropped.
+			var drainedSteering []ai.Message
 			hasMoreToolCalls = false
 			if len(toolCalls) > 0 {
 				var batch toolBatchResult
@@ -235,6 +238,7 @@ func runLoop(ctx context.Context, currentCtx *AgentContext, newMessages *[]ai.Me
 					batch = executeToolCalls(ctx, *currentCtx, assistantMsg, cfg, emit)
 				}
 				toolResults = batch.messages
+				drainedSteering = batch.steering
 				hasMoreToolCalls = !batch.terminate
 				for _, tr := range toolResults {
 					currentCtx.Messages = append(currentCtx.Messages, tr)
@@ -257,12 +261,13 @@ func runLoop(ctx context.Context, currentCtx *AgentContext, newMessages *[]ai.Me
 			mCopy := assistantMsg.Clone()
 			emit(Event{Type: EventTurnEnd, Message: &mCopy, ToolResults: append([]ai.Message(nil), toolResults...)})
 
-			if decision == TurnActionEnd {
+			if decision == TurnActionEnd && len(drainedSteering) == 0 {
 				emit(Event{Type: EventAgentEnd, Messages: append([]ai.Message(nil), (*newMessages)...)})
 				return
 			}
 			explicitContinuation = decision == TurnActionContinue
-			if cfg.GetSteering != nil {
+			pendingMessages = drainedSteering
+			if len(pendingMessages) == 0 && cfg.GetSteering != nil {
 				pendingMessages = cfg.GetSteering()
 			}
 			if hasMoreToolCalls || len(pendingMessages) > 0 {
@@ -459,6 +464,24 @@ func streamAssistantResponse(ctx context.Context, currentCtx *AgentContext, cfg 
 type toolBatchResult struct {
 	messages  []ai.Message
 	terminate bool
+	// steering holds messages drained from GetSteering while skipping the rest of the batch.
+	steering []ai.Message
+}
+
+// skippedToolCallOutcome builds the result recorded for a tool call that was not executed.
+func skippedToolCallOutcome(tc ai.ContentBlock, output string) ToolCallOutcome {
+	if output == "" {
+		output = SkippedToolCallText
+	}
+	return ToolCallOutcome{
+		ToolCall: tc,
+		Result: ToolResult{
+			Content: []ai.ContentBlock{ai.TextBlock(output)},
+			Details: map[string]any{"skipped": true},
+			IsError: true,
+		},
+		IsError: true,
+	}
 }
 
 func failToolCallsFromTruncatedMessage(toolCalls []ai.ContentBlock, emit EmitFn) toolBatchResult {
@@ -530,12 +553,20 @@ func prepareToolCall(
 	tools []Tool,
 	beforeHook func(context.Context, BeforeToolCallContext) *BeforeToolCallResult,
 	parentToolCallID string,
+	notFoundMessage func(toolName string) string,
 ) preparedCall {
 	tool, ok := findTool(tools, tc.Name)
 	if !ok {
+		msg := ""
+		if notFoundMessage != nil {
+			msg = notFoundMessage(tc.Name)
+		}
+		if msg == "" {
+			msg = fmt.Sprintf("Tool %s not found", tc.Name)
+		}
 		return preparedCall{
 			immediate:  true,
-			immResult:  ErrorToolResult(fmt.Sprintf("Tool %s not found", tc.Name)),
+			immResult:  ErrorToolResult(msg),
 			immIsError: true,
 			toolCall:   tc,
 		}
@@ -716,7 +747,7 @@ func RunNestedToolCall(
 			Args:             tc.Arguments,
 		})
 	}
-	prep := prepareToolCall(ctx, currentCtx, assistantMsg, tc, tools, cfg.BeforeToolCall, parentToolCallID)
+	prep := prepareToolCall(ctx, currentCtx, assistantMsg, tc, tools, cfg.BeforeToolCall, parentToolCallID, cfg.ToolNotFoundMessage)
 	if prep.immediate {
 		out := ToolCallOutcome{ToolCall: tc, Result: prep.immResult, IsError: prep.immIsError}
 		if emit != nil {
@@ -758,15 +789,39 @@ func executeToolCallsSequential(
 ) toolBatchResult {
 	var finalized []ToolCallOutcome
 	var messages []ai.Message
+	var steering []ai.Message
 
 	for _, tc := range toolCalls {
+		// Decide whether this not-yet-started call is skipped: the rest of a batch interrupted by
+		// steering, a call the DeferToolCall hook defers, or the first call after steering arrived.
+		skip := len(steering) > 0
+		skipOutput := ""
+		if !skip && cfg.DeferToolCall != nil {
+			skip, skipOutput = cfg.DeferToolCall(ctx, tc)
+		}
+		if !skip && cfg.SkipRemainingToolsOnSteer && cfg.GetSteering != nil {
+			if queued := cfg.GetSteering(); len(queued) > 0 {
+				steering = append(steering, queued...)
+				skip = true
+			}
+		}
+
 		emit(Event{
 			Type:       EventToolExecutionStart,
 			ToolCallID: tc.ID,
 			ToolName:   tc.Name,
 			Args:       tc.Arguments,
 		})
-		prep := prepareToolCall(ctx, currentCtx, assistantMsg, tc, currentCtx.Tools, cfg.BeforeToolCall, "")
+		if skip {
+			out := skippedToolCallOutcome(tc, skipOutput)
+			emitToolExecutionEndWithDur(out, "", false, emit)
+			trMsg := createToolResultMessage(out, false)
+			emitToolResultMessage(trMsg, emit)
+			finalized = append(finalized, out)
+			messages = append(messages, trMsg)
+			continue
+		}
+		prep := prepareToolCall(ctx, currentCtx, assistantMsg, tc, currentCtx.Tools, cfg.BeforeToolCall, "", cfg.ToolNotFoundMessage)
 		var out ToolCallOutcome
 		hasDuration := false
 		if prep.immediate {
@@ -801,6 +856,7 @@ func executeToolCallsSequential(
 	return toolBatchResult{
 		messages:  messages,
 		terminate: shouldTerminateBatch(finalized),
+		steering:  steering,
 	}
 }
 
@@ -834,7 +890,15 @@ func executeToolCallsParallel(
 			ToolName:   tc.Name,
 			Args:       tc.Arguments,
 		})
-		prep := prepareToolCall(ctx, currentCtx, assistantMsg, tc, currentCtx.Tools, cfg.BeforeToolCall, "")
+		if cfg.DeferToolCall != nil {
+			if skip, skipOutput := cfg.DeferToolCall(ctx, tc); skip {
+				out := skippedToolCallOutcome(tc, skipOutput)
+				emitToolExecutionEndWithDur(out, "", false, safeEmit)
+				slots = append(slots, slot{immediate: true, outcome: out})
+				continue
+			}
+		}
+		prep := prepareToolCall(ctx, currentCtx, assistantMsg, tc, currentCtx.Tools, cfg.BeforeToolCall, "", cfg.ToolNotFoundMessage)
 		if prep.immediate {
 			out := ToolCallOutcome{ToolCall: tc, Result: prep.immResult, IsError: prep.immIsError}
 			emitToolExecutionEndWithDur(out, "", false, safeEmit)

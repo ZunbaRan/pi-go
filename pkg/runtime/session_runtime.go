@@ -16,9 +16,8 @@ import (
 	"pi-go/pkg/agent"
 	"pi-go/pkg/ai"
 	"pi-go/pkg/ai/acp"
+	"pi-go/pkg/ai/builtins"
 	"pi-go/pkg/ai/deepseek"
-	"pi-go/pkg/ai/oauth"
-	"pi-go/pkg/ai/openai"
 	"pi-go/pkg/codemode"
 	"pi-go/pkg/compaction"
 	"pi-go/pkg/extensions"
@@ -362,18 +361,18 @@ type Options struct {
 	PromptPaths               []string
 	StreamFn                  ai.StreamFn
 	Registry                  *ai.Registry
+	SkipRemainingToolsOnSteer bool
 	Env                       map[string]string
 }
 
-// DefaultRegistry returns a fresh Registry with built-in drivers ("openai-completions",
-// "openai-responses", "openai-codex-responses", "antigravity-acp"), built-in providers
-// ("deepseek", "openai", "openai-codex", "antigravity"), and official OAuth token refreshers registered.
+// DefaultRegistry returns a fresh Registry with every built-in driver, provider and OAuth token
+// refresher registered: DeepSeek, OpenAI, Codex and Antigravity first, then the providers in
+// builtins.RegisterExtended.
 func DefaultRegistry() *ai.Registry {
-	oauth.RegisterRefreshers()
 	reg := ai.NewRegistry()
-	deepseek.Register(reg)
-	openai.RegisterAll(reg)
+	builtins.RegisterCore(reg)
 	acp.Register(reg)
+	builtins.RegisterExtended(reg)
 	return reg
 }
 
@@ -626,15 +625,20 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		}
 	}
 
-	beforeToolHook := func(_ context.Context, bctx agent.BeforeToolCallContext) *agent.BeforeToolCallResult {
+	beforeToolHook := func(hookCtx context.Context, bctx agent.BeforeToolCallContext) *agent.BeforeToolCallResult {
 		if rt.extRunner == nil {
 			return nil
 		}
-		res, err := rt.extRunner.EmitToolCall(extensions.ToolCallEvent{
+		// The hook runs under the tool call's context, so an abort is not held up by a tool_call
+		// handler that is still waiting (on a confirmation dialog, for example).
+		res, err := rt.extRunner.EmitToolCallContext(hookCtx, extensions.ToolCallEvent{
 			ToolCallID: bctx.ToolCall.ID,
 			ToolName:   bctx.ToolCall.Name,
 			Input:      bctx.Args,
 		})
+		if err != nil && hookCtx != nil && hookCtx.Err() != nil {
+			return &agent.BeforeToolCallResult{Block: true, Reason: "Operation aborted"}
+		}
 		if err != nil {
 			return &agent.BeforeToolCallResult{Block: true, Reason: err.Error()}
 		}
@@ -710,15 +714,31 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		StreamFn:        streamFn,
 		SessionID:       sessMgr.SessionID(),
 		Env:             env,
-		MaxRetries:      0, // Handled at SessionRuntime level with auto_retry_start/end events
+		MaxRetries:      -1, // Handled at SessionRuntime level with auto_retry_start/end events
 		TransformContext: func(_ context.Context, messages []ai.Message) []ai.Message {
 			if rt.extRunner == nil {
 				return messages
 			}
 			return rt.extRunner.EmitContext(messages)
 		},
-		BeforeToolCall: beforeToolHook,
-		AfterToolCall:  afterToolHook,
+		BeforeToolCall:            beforeToolHook,
+		AfterToolCall:             afterToolHook,
+		SkipRemainingToolsOnSteer: opts.SkipRemainingToolsOnSteer,
+		ToolNotFoundMessage: func(toolName string) string {
+			// Pi 1.11.0: while codemode is active, a direct call of a tool only scripts reach (an MCP
+			// tool behind code mode, a codemode or deferred tool that is not loaded) says how to reach it.
+			rt.mu.Lock()
+			defer rt.mu.Unlock()
+			if !rt.activeToolNames[codemode.ToolName] {
+				return ""
+			}
+			for _, tl := range rt.callableToolsLocked() {
+				if tl.Name == toolName {
+					return fmt.Sprintf("Tool %s is not available as a direct tool call: call it from a codemode script, as await tools.%s(args)", toolName, codemode.ToIdentifier(toolName))
+				}
+			}
+			return ""
+		},
 		FinishTurn: func(_ context.Context, turn agent.TurnContext) agent.TurnAction {
 			rt.flushPendingCustomMessages()
 			if rt.extRunner == nil {
@@ -2135,15 +2155,27 @@ func (rt *SessionRuntime) runCompactionInternal(ctx context.Context, reason, cus
 	}
 
 	entry, err := rt.sessionMgr.AppendCompaction(res.Summary, res.FirstKeptEntryID, res.TokensBefore, res.Details, fromExt, res.Usage)
-	if err == nil {
-		eCopy := entry
-		rt.emit(SessionEvent{Type: string(EventEntryAppended), Entry: &eCopy})
-		if rt.extRunner != nil {
-			rt.extRunner.EmitSessionCompact(extensions.SessionCompactEvent{
-				CompactionEntry: entry,
-				FromExtension:   fromExt,
-			})
-		}
+	if err != nil {
+		// The compaction was not recorded, so the session still holds the uncompacted branch: keep
+		// the live messages as they are instead of replacing them with a projection that lacks the
+		// summary, and report the failure.
+		err = fmt.Errorf("failed to save compaction: %w", err)
+		rt.emit(SessionEvent{
+			Type:         string(EventCompactionEnd),
+			Reason:       reason,
+			Aborted:      false,
+			WillRetry:    false,
+			ErrorMessage: err.Error(),
+		})
+		return nil, err
+	}
+	eCopy := entry
+	rt.emit(SessionEvent{Type: string(EventEntryAppended), Entry: &eCopy})
+	if rt.extRunner != nil {
+		rt.extRunner.EmitSessionCompact(extensions.SessionCompactEvent{
+			CompactionEntry: entry,
+			FromExtension:   fromExt,
+		})
 	}
 	proj := rt.sessionMgr.BuildProjection()
 	res.EstimatedTokensAfter = compaction.EstimateProjectedContextTokens(proj, rt.sessionMgr.GetBranch("")).Tokens

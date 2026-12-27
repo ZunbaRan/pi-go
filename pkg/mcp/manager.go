@@ -29,6 +29,28 @@ import (
 
 const StatelessProtocolVersion = "2026-07-28"
 
+// CloseTimeout bounds how long closing a server connection waits for its session to shut down.
+// A stdio server whose launcher exited and left a process holding its output open never reports
+// end of stream, which used to hang exit, reload and disabling the server (Pi 1.9.1 #12749).
+const CloseTimeout = 2500 * time.Millisecond
+
+// runBounded runs fn on its own goroutine and reports whether it returned within d.
+func runBounded(d time.Duration, fn func()) bool {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 // IsInputSchemaDeclarable reports whether every property name in schema matches ^[a-zA-Z0-9_.-]{1,64}$
 // (matching pi-mcp v1.9.0 isMcpInputSchemaDeclarable).
 func IsInputSchemaDeclarable(schema any) bool {
@@ -475,7 +497,7 @@ func (c *Connection) CallTool(ctx context.Context, toolName string, args map[str
 		// Reconnect once if transport dropped / session expired.
 		c.mu.Lock()
 		if c.session == cs {
-			_ = cs.Close()
+			runBounded(CloseTimeout, func() { _ = cs.Close() })
 			c.session = nil
 		}
 		c.mu.Unlock()
@@ -504,11 +526,18 @@ func (c *Connection) Close() error {
 	c.stateless = nil
 	c.stdioCmd = nil
 	c.mu.Unlock()
-	if cs != nil {
-		_ = cs.Close()
-	}
-	if ss != nil {
-		_ = ss.Close()
+	// Closing the session waits for the transport: for a stdio server that is its process exiting
+	// and its pipes reaching end of stream. Give up after CloseTimeout, then terminate the whole
+	// process group, which also ends lingering children that kept the pipes open.
+	if cs != nil || ss != nil {
+		runBounded(CloseTimeout, func() {
+			if cs != nil {
+				_ = cs.Close()
+			}
+			if ss != nil {
+				_ = ss.Close()
+			}
+		})
 	}
 	if cmd != nil {
 		tools.TerminateProcessGroup(cmd, nil, 150*time.Millisecond)
@@ -681,9 +710,16 @@ func (m *Manager) Close() error {
 	m.mu.Lock()
 	conns := append([]*Connection(nil), m.connections...)
 	m.mu.Unlock()
+	// Close servers concurrently so one slow server does not add its wait to every other one.
+	var wg sync.WaitGroup
 	for _, c := range conns {
-		_ = c.Close()
+		wg.Add(1)
+		go func(conn *Connection) {
+			defer wg.Done()
+			_ = conn.Close()
+		}(c)
 	}
+	wg.Wait()
 	return nil
 }
 

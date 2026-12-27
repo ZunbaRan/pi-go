@@ -166,15 +166,81 @@ func findWindowsBash() string {
 	return ""
 }
 
-func resolveShellInvocation(shellKind, command string) (bin string, args []string, extraEnv string, stdin string) {
-	if shellKind == "powershell" {
-		if p, err := exec.LookPath("pwsh"); err == nil {
-			return p, []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command}, "", ""
+// PowerShellTelemetryOptOutEnvVar makes PowerShell 7 (pwsh) skip its startup telemetry, which saves
+// ~25 ms of every pwsh launch (Pi 1.11.0). It is set for powershell commands unless the environment
+// already sets it.
+const PowerShellTelemetryOptOutEnvVar = "POWERSHELL_TELEMETRY_OPTOUT"
+
+var (
+	shellPathCacheMu sync.Mutex
+	shellPathCache   = make(map[string]string)
+)
+
+// cachedShellPath returns the shell binary remembered under key while that file still exists on
+// disk, and otherwise calls resolve and remembers an absolute result. Looking a shell up on Windows
+// starts where.exe (and for Git outside Program Files also `git var`), which blocked every command
+// for ~100 to 250 ms; the shell is looked up again only once its file is gone (Pi 1.11.0).
+func cachedShellPath(key string, resolve func() string) string {
+	shellPathCacheMu.Lock()
+	if p, ok := shellPathCache[key]; ok {
+		// Lstat: a Store (MSIX) pwsh.exe is an app execution alias that Stat may refuse to follow.
+		if _, err := os.Lstat(p); err == nil {
+			shellPathCacheMu.Unlock()
+			return p
 		}
-		return "powershell", []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command}, "", ""
+		delete(shellPathCache, key)
+	}
+	shellPathCacheMu.Unlock()
+
+	p := resolve()
+	if p != "" && filepath.IsAbs(p) {
+		shellPathCacheMu.Lock()
+		shellPathCache[key] = p
+		shellPathCacheMu.Unlock()
+	}
+	return p
+}
+
+func findPowerShell() string {
+	if p, err := exec.LookPath("pwsh"); err == nil {
+		return p
 	}
 	if runtime.GOOS == "windows" {
-		if p := findWindowsBash(); p != "" {
+		if p, err := exec.LookPath("powershell"); err == nil {
+			return p
+		}
+	}
+	return "powershell"
+}
+
+// withPowerShellTelemetryOptOut appends POWERSHELL_TELEMETRY_OPTOUT=1 unless env already sets the
+// variable (to any value; names compare case-insensitively on Windows).
+func withPowerShellTelemetryOptOut(env []string) []string {
+	for _, kv := range env {
+		name, _, found := strings.Cut(kv, "=")
+		if !found {
+			continue
+		}
+		if name == PowerShellTelemetryOptOutEnvVar ||
+			(runtime.GOOS == "windows" && strings.EqualFold(name, PowerShellTelemetryOptOutEnvVar)) {
+			return env
+		}
+	}
+	return append(env, PowerShellTelemetryOptOutEnvVar+"=1")
+}
+
+func resolveShellInvocation(shellKind, command string) (bin string, args []string, extraEnv string, stdin string) {
+	if shellKind == "powershell" {
+		psBin := ""
+		if runtime.GOOS == "windows" {
+			psBin = cachedShellPath("powershell", findPowerShell)
+		} else {
+			psBin = findPowerShell()
+		}
+		return psBin, []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command}, "", ""
+	}
+	if runtime.GOOS == "windows" {
+		if p := cachedShellPath("bash", findWindowsBash); p != "" {
 			if IsLegacyWSLBashPath(p) {
 				return p, []string{"-s"}, "", command
 			}
@@ -256,6 +322,9 @@ func executeShellInternal(
 	}
 	if extraEnv != "" {
 		cmd.Env = append(cmd.Env, extraEnv)
+	}
+	if shellKind == "powershell" {
+		cmd.Env = withPowerShellTelemetryOptOut(cmd.Env)
 	}
 	if stdinPayload != "" {
 		cmd.Stdin = strings.NewReader(stdinPayload)

@@ -206,8 +206,8 @@ func NewTool(opts ToolOptions) agent.Tool {
 			if opts.ReadStore != nil {
 				initialStore = opts.ReadStore()
 			}
-			var timeout time.Duration
-			if parsed.Options.TimeoutMs != nil {
+			timeout := time.Duration(DefaultTimeoutMs) * time.Millisecond
+			if parsed.Options.TimeoutMs != nil && *parsed.Options.TimeoutMs > 0 {
 				timeout = time.Duration(*parsed.Options.TimeoutMs) * time.Millisecond
 			}
 

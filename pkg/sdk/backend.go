@@ -92,8 +92,9 @@ type Config struct {
 	Registry           *ai.Registry
 	BeforeStart        func() error
 	// TrimToolPrefix optionally strips a namespace prefix (e.g. "mcp__lite__") on ToolStart/ToolEnd events.
-	TrimToolPrefix string
-	Logf           func(format string, args ...any)
+	TrimToolPrefix            string
+	SkipRemainingToolsOnSteer bool
+	Logf                      func(format string, args ...any)
 }
 
 // Backend runs pi-go completely in-process behind a thread-safe channel/method API.
@@ -185,8 +186,9 @@ func (b *Backend) startLocked(ctx context.Context) error {
 		CodemodeMode:         b.cfg.CodemodeMode,
 		CodemodeInlineBudget: b.cfg.CodemodeInlineBudget,
 		StreamFn:             b.cfg.StreamFn,
-		Registry:            b.cfg.Registry,
-		Env:                 envCopy,
+		Registry:                  b.cfg.Registry,
+		SkipRemainingToolsOnSteer: b.cfg.SkipRemainingToolsOnSteer,
+		Env:                       envCopy,
 	}
 
 	rt, err := runtime.New(ctx, rtOpts)

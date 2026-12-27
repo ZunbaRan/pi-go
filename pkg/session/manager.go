@@ -1285,7 +1285,9 @@ func (m *Manager) AppendCompaction(summary, firstKeptEntryID string, tokensBefor
 	defer m.mu.Unlock()
 	proj := BuildSessionProjection(m.entries, m.leafID, true)
 	sysMsg := ai.GetCurrentSystemMessage(proj.Messages)
-	return m.appendEntryLocked(Entry{
+	prevLeaf := m.leafID
+	prevLen := len(m.entries)
+	e, err := m.appendEntryLocked(Entry{
 		Type:             EntryTypeCompaction,
 		Summary:          summary,
 		FirstKeptEntryID: firstKeptEntryID,
@@ -1295,6 +1297,18 @@ func (m *Manager) AppendCompaction(summary, firstKeptEntryID string, tokensBefor
 		Usage:            usage,
 		SystemMessage:    sysMsg,
 	})
+	if err != nil {
+		// A compaction that could not be saved must not stay in the in-memory tree: it would cut the
+		// context there while the session file (and the caller's live messages) still hold the full
+		// branch. Drop it so a failed compaction changes nothing.
+		if len(m.entries) == prevLen+1 && m.entries[prevLen].ID == e.ID {
+			m.entries = m.entries[:prevLen]
+			delete(m.byID, e.ID)
+			m.leafID = prevLeaf
+		}
+		return e, err
+	}
+	return e, nil
 }
 
 // BranchWithSummary branches from branchFromID (nil for root) and appends a branch_summary entry.

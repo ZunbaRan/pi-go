@@ -887,12 +887,46 @@ func (r *Runner) EmitMessageEnd(msg ai.Message) *ai.Message {
 }
 
 func (r *Runner) EmitToolCall(ev ToolCallEvent) (*ToolCallResult, error) {
+	return r.emitToolCall(context.Background(), ev)
+}
+
+// EmitToolCallContext runs the tool_call handlers like EmitToolCall but gives up as soon as ctx is
+// cancelled: it returns ctx.Err() without waiting for a handler that is still running (one blocked
+// on a confirmation dialog, for example), and no further handler is started.
+func (r *Runner) EmitToolCallContext(ctx context.Context, ev ToolCallEvent) (*ToolCallResult, error) {
+	if ctx == nil {
+		return r.EmitToolCall(ev)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	type outcome struct {
+		res *ToolCallResult
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		res, err := r.emitToolCall(ctx, ev)
+		done <- outcome{res: res, err: err}
+	}()
+	select {
+	case o := <-done:
+		return o.res, o.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (r *Runner) emitToolCall(runCtx context.Context, ev ToolCallEvent) (*ToolCallResult, error) {
 	ctx := r.CreateContext()
 	for _, ext := range r.snapshotExtensions() {
 		ext.mu.RLock()
 		fns := slices.Clone(ext.onToolCall)
 		ext.mu.RUnlock()
 		for _, fn := range fns {
+			if err := runCtx.Err(); err != nil {
+				return nil, err
+			}
 			res, err := fn(ctx, ev)
 			if err != nil {
 				r.reportErr(ext.Path, "tool_call", err)
