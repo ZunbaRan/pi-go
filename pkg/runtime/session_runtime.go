@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -295,18 +296,19 @@ type SessionStats struct {
 
 // StateSnapshot matches Pi's RpcSessionState.
 type StateSnapshot struct {
-	Model                 *ai.Model        `json:"model,omitempty"`
-	ThinkingLevel         ai.ThinkingLevel `json:"thinkingLevel"`
-	IsStreaming           bool             `json:"isStreaming"`
-	IsCompacting          bool             `json:"isCompacting"`
-	SteeringMode          agent.QueueMode  `json:"steeringMode"`
-	FollowUpMode          agent.QueueMode  `json:"followUpMode"`
-	SessionFile           string           `json:"sessionFile,omitempty"`
-	SessionID             string           `json:"sessionId"`
-	SessionName           string           `json:"sessionName,omitempty"`
-	AutoCompactionEnabled bool             `json:"autoCompactionEnabled"`
-	MessageCount          int              `json:"messageCount"`
-	PendingMessageCount   int              `json:"pendingMessageCount"`
+	Model                 *ai.Model           `json:"model,omitempty"`
+	ThinkingLevel         ai.ThinkingLevel    `json:"thinkingLevel"`
+	IsStreaming           bool                `json:"isStreaming"`
+	IsCompacting          bool                `json:"isCompacting"`
+	SteeringMode          agent.QueueMode     `json:"steeringMode"`
+	FollowUpMode          agent.QueueMode     `json:"followUpMode"`
+	SessionFile           string              `json:"sessionFile,omitempty"`
+	SessionID             string              `json:"sessionId"`
+	SessionName           string              `json:"sessionName,omitempty"`
+	AutoCompactionEnabled bool                `json:"autoCompactionEnabled"`
+	MessageCount          int                 `json:"messageCount"`
+	PendingMessageCount   int                 `json:"pendingMessageCount"`
+	Diagnostics           []skills.Diagnostic `json:"diagnostics,omitempty"`
 }
 
 // PromptOptions configures a single SessionRuntime.Prompt invocation.
@@ -415,6 +417,7 @@ type SessionRuntime struct {
 	codemodeMode         string
 	codemodeInlineBudget int
 	diagnostics          []skills.Diagnostic
+	mcpDiagnostics       []skills.Diagnostic
 
 	allTools             []agent.Tool
 	toolSources          map[string]skills.SourceInfo
@@ -459,11 +462,20 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 
 	var reg *ai.Registry
 	var loadDiags []skills.Diagnostic
+	authLoadFailed := false
 	if opts.Registry != nil {
 		reg = opts.Registry.Clone()
 		if agentDir != "" && reg.AuthStorage() == nil {
-			if authStore, authErr := ai.LoadAuthStorage(filepath.Join(agentDir, "auth.json")); authErr == nil {
+			authPath := filepath.Join(agentDir, "auth.json")
+			if authStore, authErr := ai.LoadAuthStorage(authPath); authErr == nil {
 				reg.SetAuthStorage(authStore)
+			} else {
+				authLoadFailed = true
+				loadDiags = append(loadDiags, skills.Diagnostic{
+					Type:    "warning",
+					Message: authErr.Error(),
+					Path:    authPath,
+				})
 			}
 		}
 	} else {
@@ -477,14 +489,25 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 					Path:    modelsPath,
 				})
 			}
-			if authStore, authErr := ai.LoadAuthStorage(filepath.Join(agentDir, "auth.json")); authErr == nil {
+			authPath := filepath.Join(agentDir, "auth.json")
+			if authStore, authErr := ai.LoadAuthStorage(authPath); authErr == nil {
 				reg.SetAuthStorage(authStore)
+			} else {
+				authLoadFailed = true
+				loadDiags = append(loadDiags, skills.Diagnostic{
+					Type:    "warning",
+					Message: authErr.Error(),
+					Path:    authPath,
+				})
 			}
 		}
 	}
 
 	env := make(map[string]string)
-	loadAuthJSONIntoEnv(agentDir, reg, env)
+	envAuthDiags := loadAuthJSONIntoEnv(agentDir, reg, env)
+	if !authLoadFailed {
+		loadDiags = append(loadDiags, envAuthDiags...)
+	}
 	for k, v := range opts.Env {
 		env[k] = v
 	}
@@ -492,7 +515,8 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		env["PI_ACP_CWD"] = cwd
 	}
 
-	userSettings := LoadUserSettings(agentDir, cwd)
+	userSettings, settingsDiags := LoadUserSettings(agentDir, cwd)
+	loadDiags = append(loadDiags, settingsDiags...)
 	if opts.SessionDir == "" && userSettings.SessionDir != "" {
 		opts.SessionDir = tools.ResolvePath(userSettings.SessionDir, cwd)
 	}
@@ -834,17 +858,34 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 	return rt, nil
 }
 
-func loadAuthJSONIntoEnv(agentDir string, reg *ai.Registry, env map[string]string) {
+func loadAuthJSONIntoEnv(agentDir string, reg *ai.Registry, env map[string]string) []skills.Diagnostic {
 	if agentDir == "" {
-		return
+		return nil
 	}
-	b, err := os.ReadFile(filepath.Join(agentDir, "auth.json"))
+	authPath := filepath.Join(agentDir, "auth.json")
+	b, err := os.ReadFile(authPath)
 	if err != nil {
-		return
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return []skills.Diagnostic{{
+			Type:    "warning",
+			Message: fmt.Sprintf("failed to read auth.json: %v", err),
+			Path:    authPath,
+		}}
+	}
+	b = bytes.TrimPrefix(b, []byte("\xef\xbb\xbf"))
+	cleaned := ai.StripJSONComments(b)
+	if len(bytes.TrimSpace(cleaned)) == 0 {
+		return nil
 	}
 	var raw map[string]any
-	if json.Unmarshal(b, &raw) != nil {
-		return
+	if err := json.Unmarshal(cleaned, &raw); err != nil {
+		return []skills.Diagnostic{{
+			Type:    "warning",
+			Message: fmt.Sprintf("failed to parse auth.json: %v", err),
+			Path:    authPath,
+		}}
 	}
 	for provID, entry := range raw {
 		var key string
@@ -867,6 +908,7 @@ func loadAuthJSONIntoEnv(agentDir string, reg *ai.Registry, env map[string]strin
 			}
 		}
 	}
+	return nil
 }
 
 func initSessionManager(cwd, agentDir string, opts Options) (*session.Manager, error) {
@@ -1513,15 +1555,23 @@ func (rt *SessionRuntime) SessionManager() *session.Manager { return rt.sessionM
 // Registry returns the underlying *ai.Registry.
 func (rt *SessionRuntime) Registry() *ai.Registry { return rt.registry }
 
-// Diagnostics returns startup and resource-loading diagnostics (including non-fatal models.json warnings).
+// Diagnostics returns startup and resource-loading diagnostics (including non-fatal config and MCP warnings).
 func (rt *SessionRuntime) Diagnostics() []skills.Diagnostic {
 	rt.mu.Lock()
-	out := slices.Clone(rt.diagnostics)
+	out := make([]skills.Diagnostic, 0, len(rt.diagnostics)+len(rt.mcpDiagnostics))
+	out = append(out, rt.diagnostics...)
+	out = append(out, rt.mcpDiagnostics...)
 	rt.mu.Unlock()
 	if rt.resourceLoader != nil {
 		out = append(out, rt.resourceLoader.Diagnostics()...)
 	}
 	return out
+}
+
+func (rt *SessionRuntime) setMCPDiagnostics(diags []skills.Diagnostic) {
+	rt.mu.Lock()
+	rt.mcpDiagnostics = slices.Clone(diags)
+	rt.mu.Unlock()
 }
 
 func (rt *SessionRuntime) isPromptPreflight() bool {
@@ -2554,6 +2604,7 @@ func (rt *SessionRuntime) GetState() StateSnapshot {
 		AutoCompactionEnabled: autoComp,
 		MessageCount:          nonSysCount,
 		PendingMessageCount:   rt.agent.PendingMessageCount(),
+		Diagnostics:           rt.Diagnostics(),
 	}
 }
 
