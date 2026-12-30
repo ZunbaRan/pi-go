@@ -43,8 +43,35 @@ func TestHelperFakeAgyProcess(t *testing.T) {
 		os.Exit(2)
 	}
 
+	hasArg := func(want string) bool {
+		for _, a := range os.Args {
+			if a == want {
+				return true
+			}
+		}
+		return false
+	}
 	for _, arg := range os.Args {
 		if arg == "usage" {
+			// Real `agy usage` rejects `--gemini-dir` and `--app-data-dir` with exit code 2!
+			if hasArg("--gemini-dir") || hasArg("--app-data-dir") {
+				fmt.Fprintln(os.Stderr, "flag provided but not defined: -gemini-dir")
+				os.Exit(2)
+			}
+			usageMode := os.Getenv("FAKE_AGY_USAGE_SCENARIO")
+			if hasArg("--json") {
+				switch usageMode {
+				case "no_json_flag":
+					fmt.Fprintln(os.Stderr, "flag provided but not defined: -json")
+					os.Exit(2)
+				case "workspace_json":
+					fmt.Fprint(os.Stdout, fakeWorkspaceUsageJSON)
+					os.Exit(0)
+				default:
+					fmt.Fprint(os.Stdout, fakeUsageJSON)
+					os.Exit(0)
+				}
+			}
 			// The table `agy usage` prints: group, window, remaining, reset.
 			fmt.Fprint(os.Stdout, fakeUsageOutput)
 			os.Exit(0)
@@ -63,11 +90,6 @@ func TestHelperFakeAgyProcess(t *testing.T) {
 	}
 
 	mode := os.Getenv("FAKE_AGY_SCENARIO")
-	fixtureBytes, err := os.ReadFile(os.Getenv("FAKE_AGY_FIXTURE_PATH"))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed reading fixture: %v\n", err)
-		os.Exit(1)
-	}
 	var fixture struct {
 		Initialize   json.RawMessage `json:"initialize"`
 		SessionNew   json.RawMessage `json:"sessionNew"`
@@ -76,9 +98,20 @@ func TestHelperFakeAgyProcess(t *testing.T) {
 			Usage      json.RawMessage `json:"usage"`
 		} `json:"promptResult"`
 	}
-	if err := json.Unmarshal(fixtureBytes, &fixture); err != nil {
-		fmt.Fprintf(os.Stderr, "failed parsing fixture: %v\n", err)
-		os.Exit(1)
+	if fixturePath := strings.TrimSpace(os.Getenv("FAKE_AGY_FIXTURE_PATH")); fixturePath != "" {
+		fixtureBytes, err := os.ReadFile(fixturePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed reading fixture: %v\n", err)
+			os.Exit(1)
+		}
+		if err := json.Unmarshal(fixtureBytes, &fixture); err != nil {
+			fmt.Fprintf(os.Stderr, "failed parsing fixture: %v\n", err)
+			os.Exit(1)
+		}
+	} else {
+		fixture.Initialize = json.RawMessage(`{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}`)
+		fixture.SessionNew = json.RawMessage(`{"sessionId":"agy-session-1","configOptions":[]}`)
+		fixture.PromptResult.StopReason = "end_turn"
 	}
 
 	scanner := bufio.NewScanner(os.Stdin)
@@ -186,6 +219,20 @@ func TestHelperFakeAgyProcess(t *testing.T) {
 				},
 			})
 
+		case "session/close":
+			if recPath := os.Getenv("FAKE_AGY_CLOSED_SESSION_FILE"); recPath != "" {
+				var p struct {
+					SessionID string `json:"sessionId"`
+				}
+				_ = json.Unmarshal(msg.Params, &p)
+				_ = os.WriteFile(recPath, []byte(p.SessionID), 0o600)
+			}
+			writeJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      msg.ID,
+				"result":  map[string]any{},
+			})
+
 		case "session/cancel":
 			select {
 			case <-cancelCh:
@@ -194,8 +241,44 @@ func TestHelperFakeAgyProcess(t *testing.T) {
 			}
 
 		case "session/prompt":
+			var promptParams struct {
+				SessionID string `json:"sessionId"`
+				Prompt    []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"prompt"`
+			}
+			_ = json.Unmarshal(msg.Params, &promptParams)
 			promptID := msg.ID
 			go func() {
+				if len(promptParams.Prompt) == 1 && strings.TrimSpace(promptParams.Prompt[0].Text) == "/usage" {
+					usageReply := os.Getenv("FAKE_AGY_ACP_USAGE_TEXT")
+					if usageReply == "" {
+						usageReply = fakeACPUsageMarkdown
+					}
+					sid := promptParams.SessionID
+					if sid == "" {
+						sid = "agy-session-1"
+					}
+					writeJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": sid,
+							"update": map[string]any{
+								"sessionUpdate": "agent_message_chunk",
+								"content":       map[string]any{"type": "text", "text": usageReply},
+							},
+						},
+					})
+					writeJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      promptID,
+						"result":  map[string]any{"stopReason": "end_turn"},
+					})
+					return
+				}
+
 				if mode == "slow_cancel" {
 					writeJSON(map[string]any{
 						"jsonrpc": "2.0",
@@ -720,6 +803,91 @@ const fakeUsageOutput = "Model group\tWindow\tRemaining\tResets\n" +
 	"Gemini Flash\tFive hour\t60%\t2026-12-26T19:00:00Z\n" +
 	"Gemini Flash\tWeekly\t90%\t\n"
 
+const fakeUsageJSON = `{
+  "conversation_id": "",
+  "status": "SUCCESS",
+  "response": "Gemini Models\tWeekly Limit Remaining\t85%\t2027-01-03T01:53:58Z\nGemini Models\tFive Hour Limit Remaining\t88%\t2026-12-28T04:41:08Z\nClaude and GPT models\tWeekly Limit Remaining\t100%\t\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t\n",
+  "command": {
+    "name": "usage",
+    "data": {
+      "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "description": "Models within this group: Gemini Neon, Gemini Carbon",
+          "buckets": [
+            {
+              "id": "gemini-weekly",
+              "name": "Weekly Limit Remaining",
+              "window": "weekly",
+              "remaining_fraction": 0.85,
+              "reset_time": "2027-01-03T01:53:58Z"
+            },
+            {
+              "id": "gemini-5h",
+              "name": "Five Hour Limit Remaining",
+              "window": "5h",
+              "remaining_fraction": 0.88,
+              "reset_time": "2026-12-28T04:41:08Z"
+            }
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+          "buckets": [
+            {
+              "id": "3p-weekly",
+              "name": "Weekly Limit Remaining",
+              "window": "weekly",
+              "remaining_fraction": 1
+            },
+            {
+              "id": "3p-5h",
+              "name": "Five Hour Limit Remaining",
+              "window": "5h",
+              "remaining_fraction": 1
+            }
+          ]
+        }
+      ]
+    }
+  }
+}`
+
+const fakeWorkspaceUsageJSON = `{
+  "status": "SUCCESS",
+  "response": "Gemini Teams Quota\n",
+  "command": {
+    "name": "usage",
+    "data": {
+      "groups": [
+        {
+          "name": "Gemini Teams Quota",
+          "buckets": [
+            {
+              "id": "workspace-credits",
+              "name": "Workspace AI Credits",
+              "description": "Managed by Google Workspace Team Standard"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}`
+
+const fakeACPUsageMarkdown = "### Session\n" +
+	"- Context: 0 / 1048576 tokens (0%)\n" +
+	"- Total tokens: 0\n\n" +
+	"### Quota\n" +
+	"- **Gemini Models**\n" +
+	"  - Weekly Limit Remaining: 82% (resets 2027-01-03 09:53 UTC)\n" +
+	"  - Five Hour Limit Remaining: 91% (resets 2026-12-28 12:41:08 UTC)\n" +
+	"- **Claude and GPT models**\n" +
+	"  - Weekly Limit Remaining: 100%\n" +
+	"  - Five Hour Limit Remaining: 100%\n"
+
 // fakeAgyWrapper writes a launcher script that runs this test binary as the
 // fake `agy` and returns its path.
 func fakeAgyWrapper(t *testing.T) string {
@@ -1086,13 +1254,150 @@ func TestQuotaParsingFiveHourAndWeekly(t *testing.T) {
 		}
 	}
 
-	// QueryQuota runs the official `agy usage` command.
+	// QueryQuota runs the official `agy usage --json` command for the global profile.
 	live, err := acp.QueryQuota(context.Background(), acp.AuthOptions{BinaryPath: fakeAgyWrapper(t)})
 	if err != nil {
 		t.Fatalf("QueryQuota failed: %v", err)
 	}
 	if live.FiveHour == nil || live.Weekly == nil || live.FetchedAt.IsZero() || len(live.Buckets) != 4 {
 		t.Errorf("unexpected live quota snapshot: %+v", live)
+	}
+}
+
+func TestQuotaJSONWorkspaceSummariesTimezonesAndIsolatedProfileACPUsage(t *testing.T) {
+	// 1. ParseUsageJSON preserves all 4 uncollapsed model-group buckets from real `agy usage --json`.
+	snap, err := acp.ParseUsageJSON([]byte(fakeUsageJSON))
+	if err != nil {
+		t.Fatalf("ParseUsageJSON failed: %v", err)
+	}
+	if len(snap.Buckets) != 4 {
+		t.Fatalf("expected 4 uncollapsed buckets, got %d: %+v", len(snap.Buckets), snap.Buckets)
+	}
+	if b := snap.Buckets[0]; b.Group != "Gemini Models" || b.Window != acp.QuotaWindowWeekly || b.RemainingPercent != 85 || b.UsedPercent != 15 || b.ResetsAt == nil {
+		t.Fatalf("bucket[0] = %+v", b)
+	}
+	if b := snap.Buckets[1]; b.Group != "Gemini Models" || b.Window != acp.QuotaWindowFiveHour || b.RemainingPercent != 88 || b.UsedPercent != 12 || b.ResetsAt == nil {
+		t.Fatalf("bucket[1] = %+v", b)
+	}
+	if b := snap.Buckets[2]; b.Group != "Claude and GPT models" || b.Window != acp.QuotaWindowWeekly || b.RemainingPercent != 100 || b.UsedPercent != 0 || b.ResetsAt != nil {
+		t.Fatalf("bucket[2] = %+v", b)
+	}
+	if b := snap.Buckets[3]; b.Group != "Claude and GPT models" || b.Window != acp.QuotaWindowFiveHour || b.RemainingPercent != 100 || b.UsedPercent != 0 || b.ResetsAt != nil {
+		t.Fatalf("bucket[3] = %+v", b)
+	}
+
+	// 2. Top-level `groups[]` + reset_time <= 1971 epoch guard.
+	topLevelJSON := `{
+		"groups": [{
+			"name": "Gemini Models",
+			"buckets": [
+				{"window": "5h", "name": "Five Hour Limit Remaining", "remaining_fraction": 0.5, "reset_time": "1970-01-01T08:00:00+08:00"},
+				{"window": "weekly", "name": "Weekly Limit Remaining", "remaining_fraction": 0.75, "reset_time": "1971-12-31T23:59:59Z"}
+			]
+		}]
+	}`
+	epochSnap, err := acp.ParseUsageJSON([]byte(topLevelJSON))
+	if err != nil || len(epochSnap.Buckets) != 2 {
+		t.Fatalf("ParseUsageJSON top-level groups failed: %+v (%v)", epochSnap, err)
+	}
+	for i, b := range epochSnap.Buckets {
+		if b.ResetsAt != nil {
+			t.Fatalf("bucket[%d] reset_time <= 1971 must be ignored, got %v", i, b.ResetsAt)
+		}
+	}
+
+	// 3. Workspace / AI Credits / PAYG / unavailable accounts without remaining_fraction populate Summary with zero fake percentages.
+	wsSnap, err := acp.ParseUsageJSON([]byte(fakeWorkspaceUsageJSON))
+	if err != nil {
+		t.Fatalf("ParseUsageJSON workspace failed: %v", err)
+	}
+	if len(wsSnap.Buckets) != 0 || wsSnap.FiveHour != nil || wsSnap.Weekly != nil {
+		t.Fatalf("workspace account must not invent percentage buckets: %+v", wsSnap)
+	}
+	if !strings.Contains(wsSnap.Summary, "Gemini Teams Quota") {
+		t.Fatalf("expected Gemini Teams Quota in Summary, got %q", wsSnap.Summary)
+	}
+
+	nullFracJSON := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":null}]}]}}}`
+	unavailSnap, err := acp.ParseUsageJSON([]byte(nullFracJSON))
+	if err != nil || len(unavailSnap.Buckets) != 0 || unavailSnap.Summary == "" {
+		t.Fatalf("null remaining_fraction should yield Summary with 0 buckets, got %+v (%v)", unavailSnap, err)
+	}
+
+	// 4. ParseUsageOutput supports "2006-01-02 15:04 MST", "2006-01-02 15:04:05 MST", spinner `\r` frames, and ACP `/usage` markdown.
+	ttyText := "\r⠋ Fetching usage...\r⠙ Fetching usage...\rQuota:\n" +
+		"Gemini Models          Weekly Limit Remaining     85%   2027-01-03 09:53 CST\n" +
+		"Gemini Models          Five Hour Limit Remaining  85%   2026-12-28 12:41:08 UTC\n" +
+		"Claude and GPT models  Weekly Limit Remaining     100%  \n" +
+		"Claude and GPT models  Five Hour Limit Remaining  100%  \n"
+	ttySnap, err := acp.ParseUsageOutput(ttyText)
+	if err != nil || len(ttySnap.Buckets) != 4 {
+		t.Fatalf("ParseUsageOutput TTY output failed: %+v (%v)", ttySnap, err)
+	}
+	if ttySnap.Buckets[0].ResetsAt == nil || ttySnap.Buckets[1].ResetsAt == nil {
+		t.Fatalf("expected MST timestamps to parse cleanly, got %+v", ttySnap.Buckets)
+	}
+
+	mdSnap, err := acp.ParseUsageOutput(fakeACPUsageMarkdown)
+	if err != nil || len(mdSnap.Buckets) != 4 {
+		t.Fatalf("ParseUsageOutput ACP `/usage` markdown failed: %+v (%v)", mdSnap, err)
+	}
+	if mdSnap.Buckets[0].Group != "Gemini Models" || mdSnap.Buckets[0].RemainingPercent != 82 || mdSnap.Buckets[1].RemainingPercent != 91 {
+		t.Fatalf("unexpected ACP `/usage` markdown buckets: %+v", mdSnap.Buckets)
+	}
+
+	mdTable := "### Quota Limits\n| Model Group | Window | Remaining | Resets |\n| --- | --- | --- | --- |\n| Gemini Models | 5-hour | 77% | 2026-12-28 14:00 UTC |\n"
+	tblSnap, err := acp.ParseUsageOutput(mdTable)
+	if err != nil || len(tblSnap.Buckets) != 1 || tblSnap.Buckets[0].Group != "Gemini Models" || tblSnap.Buckets[0].RemainingPercent != 77 || tblSnap.Buckets[0].ResetsAt == nil {
+		t.Fatalf("ParseUsageOutput markdown table failed: %+v (%v)", tblSnap, err)
+	}
+
+	wsTextSnap, err := acp.ParseUsageOutput("Quota:\nWorkspace AI Credits (Pay-as-you-go)\n")
+	if err != nil || len(wsTextSnap.Buckets) != 0 || !strings.Contains(wsTextSnap.Summary, "Workspace AI Credits") {
+		t.Fatalf("ParseUsageOutput Workspace text summary failed: %+v (%v)", wsTextSnap, err)
+	}
+
+	// 5. QueryQuota global fallback when older `agy` rejects `--json`.
+	wrapper := fakeAgyWrapper(t)
+	t.Setenv("FAKE_AGY_USAGE_SCENARIO", "no_json_flag")
+	fallbackSnap, err := acp.QueryQuota(context.Background(), acp.AuthOptions{BinaryPath: wrapper})
+	if err != nil || len(fallbackSnap.Buckets) != 4 {
+		t.Fatalf("QueryQuota fallback to TSV `agy usage` failed: %+v (%v)", fallbackSnap, err)
+	}
+	t.Setenv("FAKE_AGY_USAGE_SCENARIO", "workspace_json")
+	globalWsSnap, err := acp.QueryQuota(context.Background(), acp.AuthOptions{BinaryPath: wrapper})
+	if err != nil || len(globalWsSnap.Buckets) != 0 || !strings.Contains(globalWsSnap.Summary, "Gemini Teams Quota") {
+		t.Fatalf("QueryQuota global Workspace JSON failed: %+v (%v)", globalWsSnap, err)
+	}
+	t.Setenv("FAKE_AGY_USAGE_SCENARIO", "")
+
+	// 6. QueryQuota on isolated ProfileDir NEVER runs `agy usage --gemini-dir` (which exits 2 in fakeAgy);
+	// instead it queries `/usage` via a short-lived `agy acp` session and closes the disposable session!
+	closedFile := filepath.Join(t.TempDir(), "closed-sid.txt")
+	t.Setenv("FAKE_AGY_CLOSED_SESSION_FILE", closedFile)
+	profileDir := filepath.Join(t.TempDir(), "work-profile")
+	isoSnap, err := acp.QueryQuota(context.Background(), acp.AuthOptions{
+		BinaryPath: wrapper,
+		ProfileDir: profileDir,
+	})
+	if err != nil {
+		t.Fatalf("QueryQuota isolated profile failed: %v", err)
+	}
+	if len(isoSnap.Buckets) != 4 || isoSnap.Buckets[0].Group != "Gemini Models" || isoSnap.Buckets[0].RemainingPercent != 82 {
+		t.Fatalf("unexpected isolated profile quota snapshot: %+v", isoSnap)
+	}
+	if closedBytes, rErr := os.ReadFile(closedFile); rErr != nil || strings.TrimSpace(string(closedBytes)) != "agy-session-1" {
+		t.Fatalf("expected disposable ACP session to be closed via session/close, got %q (%v)", string(closedBytes), rErr)
+	}
+
+	// Isolated profile `/usage` without percentage buckets sets snap.Summary cleanly.
+	t.Setenv("FAKE_AGY_ACP_USAGE_TEXT", "### Session\n- Context: 0 / 1048576 tokens (0%)\n\n### Quota Limits\nGemini Teams Quota · Workspace AI Credits\n")
+	isoWsSnap, err := acp.QueryQuota(context.Background(), acp.AuthOptions{
+		BinaryPath: wrapper,
+		ProfileDir: profileDir,
+	})
+	if err != nil || len(isoWsSnap.Buckets) != 0 || !strings.Contains(isoWsSnap.Summary, "Gemini Teams Quota") {
+		t.Fatalf("QueryQuota isolated Workspace summary failed: %+v (%v)", isoWsSnap, err)
 	}
 }
 

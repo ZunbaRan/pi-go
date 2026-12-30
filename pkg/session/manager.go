@@ -1398,3 +1398,121 @@ func (m *Manager) AppendSessionInfo(name string) (Entry, error) {
 		Name: name,
 	})
 }
+
+// UnfinishedTail describes whether a session's active branch ended mid-turn
+// due to an abrupt process exit, crash, or container restart.
+type UnfinishedTail struct {
+	// MissingToolCalls lists assistant tool calls on the trailing turn that
+	// have no matching RoleToolResult entry yet, in original call order.
+	MissingToolCalls []ai.ContentBlock
+	// EndsWithUnansweredUser is true when the last conversational message on
+	// the branch is a user prompt with no assistant reply yet.
+	EndsWithUnansweredUser bool
+	// LastUserText holds the trailing user prompt text when EndsWithUnansweredUser is true.
+	LastUserText string
+}
+
+// Interrupted reports whether the active branch was cut off mid-turn.
+func (u UnfinishedTail) Interrupted() bool {
+	return len(u.MissingToolCalls) > 0 || u.EndsWithUnansweredUser
+}
+
+// InspectUnfinishedTail inspects the current branch projection for dangling
+// unanswered tool calls or an unanswered trailing user prompt.
+func (m *Manager) InspectUnfinishedTail() UnfinishedTail {
+	proj := m.BuildProjection()
+	return inspectMessagesTail(proj.Messages)
+}
+
+func inspectMessagesTail(msgs []ai.Message) UnfinishedTail {
+	// Find the last non-system conversational message index.
+	lastConv := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		switch msgs[i].Role {
+		case ai.RoleUser, ai.RoleAssistant, ai.RoleToolResult:
+			lastConv = i
+			break
+		}
+		if lastConv >= 0 {
+			break
+		}
+	}
+	if lastConv < 0 {
+		return UnfinishedTail{}
+	}
+	if msgs[lastConv].Role == ai.RoleUser {
+		return UnfinishedTail{
+			EndsWithUnansweredUser: true,
+			LastUserText:           msgs[lastConv].TextContent(),
+		}
+	}
+
+	// Walk backward across trailing toolResult messages to locate their owning assistant message.
+	asstIdx := -1
+	answered := make(map[string]bool)
+	for i := lastConv; i >= 0; i-- {
+		role := msgs[i].Role
+		if role == ai.RoleToolResult {
+			if msgs[i].ToolCallID != "" {
+				answered[msgs[i].ToolCallID] = true
+			}
+			continue
+		}
+		if role == ai.RoleAssistant {
+			asstIdx = i
+		}
+		break
+	}
+	if asstIdx < 0 {
+		return UnfinishedTail{}
+	}
+	var missing []ai.ContentBlock
+	for _, tc := range msgs[asstIdx].ToolCalls() {
+		if tc.ID != "" && !answered[tc.ID] {
+			missing = append(missing, tc)
+		}
+	}
+	return UnfinishedTail{MissingToolCalls: missing}
+}
+
+// DefaultInterruptedToolReceiptText is recorded for tool calls cut off by a crash or restart.
+const DefaultInterruptedToolReceiptText = "Tool execution was interrupted because the host process exited before the tool finished; its side effects may or may not have completed."
+
+// RepairInterruptedToolCalls appends synthetic RoleToolResult ("interrupted")
+// entries for any dangling unanswered tool calls at the tail of the active
+// branch, ensuring strict tool_use -> tool_result pairing on Anthropic, OpenAI
+// Responses, and Gemini after a crash or force-quit. It returns the appended
+// repair entries (empty when no dangling tool calls exist).
+func (m *Manager) RepairInterruptedToolCalls(reason string) ([]Entry, error) {
+	tail := m.InspectUnfinishedTail()
+	if len(tail.MissingToolCalls) == 0 {
+		return nil, nil
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = DefaultInterruptedToolReceiptText
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	appended := make([]Entry, 0, len(tail.MissingToolCalls))
+	for _, tc := range tail.MissingToolCalls {
+		tr := ai.Message{
+			Role:            ai.RoleToolResult,
+			ToolCallID:      tc.ID,
+			ToolName:        tc.Name,
+			Content:         []ai.ContentBlock{ai.TextBlock(reason)},
+			ContentIsBlocks: true,
+			Details:         map[string]any{"interrupted": true},
+			IsError:         true,
+			Timestamp:       ai.NowMillis(),
+		}
+		e, err := m.appendEntryLocked(Entry{
+			Type:    EntryTypeMessage,
+			Message: &tr,
+		})
+		if err != nil {
+			return appended, err
+		}
+		appended = append(appended, e)
+	}
+	return appended, nil
+}

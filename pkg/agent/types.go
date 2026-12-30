@@ -94,6 +94,7 @@ type ToolCallContext struct {
 	Thinking    ai.ThinkingLevel
 	SessionID   string
 	SessionFile string
+	Caller      string // "model" (default) or "tools" (nested programmatic call, e.g. codemode)
 	Tools       []Tool // Callable tools for nested execution (e.g. codemode)
 	ExecuteTool ExecuteNestedToolFn
 }
@@ -112,7 +113,11 @@ type Tool struct {
 	Namespace           *ToolNamespace
 	ExecutionMode       ToolExecutionMode
 	PrepareArguments    func(args map[string]any) map[string]any
-	Execute             func(ctx context.Context, toolCallID string, params map[string]any, onUpdate ToolUpdateCallback, callCtx *ToolCallContext) (ToolResult, error)
+	// Subject optionally extracts a compact (<1 KB JSON) summary of what a tool
+	// call acted on (e.g. {"path": "..."} for write/edit) so UIs can render
+	// modified files from nested codemode scripts even when raw args were truncated.
+	Subject func(args map[string]any, outcome ToolCallOutcome) map[string]any
+	Execute func(ctx context.Context, toolCallID string, params map[string]any, onUpdate ToolUpdateCallback, callCtx *ToolCallContext) (ToolResult, error)
 }
 
 // Declaration returns the LLM-facing ToolDeclaration for t.
@@ -249,6 +254,15 @@ type LoopConfig struct {
 	// call it has not started yet. Once steering messages are queued, that call and the rest of the
 	// batch are skipped and the steering messages are delivered right after the tool results.
 	SkipRemainingToolsOnSteer bool
+	// MaxTurns optionally caps the number of tool-executing rounds in one run.
+	// When > 0 and reached, the round that hits MaxTurns finishes its tools and
+	// ends the run cleanly (calling OnMaxTurnsReached if set) instead of looping forever.
+	MaxTurns          int
+	OnMaxTurnsReached func(turns int)
+	// OnToolCallSettled is optionally invoked as soon as each individual tool call
+	// (including in a parallel batch) finishes, enabling crash-safe incremental
+	// receipt persistence before waiting for sibling tools.
+	OnToolCallSettled func(msg ai.Message)
 	// ToolNotFoundMessage may supply the error text for a call of a tool that is not in the model's
 	// tool set (for example one only codemode scripts reach). An empty result keeps "Tool X not found".
 	ToolNotFoundMessage func(toolName string) string

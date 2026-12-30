@@ -69,7 +69,11 @@ func BuiltinCodemodeExtension(rt *SessionRuntime) extensions.InlineExtension {
 				defer rt.mu.Unlock()
 				return rt.callableToolsLocked()
 			},
-			InlineBudget: rt.effectiveCodemodeBudget(),
+			PendingNamespaces:    rt.PendingNamespaces,
+			WaitPendingNamespace: rt.WaitPendingNamespace,
+			Registry:             rt.registry,
+			GetEnv:               rt.snapshotAuthEnv,
+			InlineBudget:         rt.effectiveCodemodeBudget(),
 		})
 		pi.RegisterTool(extensions.ToolDefinition{
 			Tool:          cmTool,
@@ -208,7 +212,26 @@ func BuiltinMCPExtension(initCtx context.Context, rt *SessionRuntime) extensions
 			})
 			mgr = newMgr
 			rt.mcpMgr = newMgr
+			var pendingCleanup []func()
+			for _, e := range entries {
+				if !e.Config.IsEnabled() {
+					continue
+				}
+				if ns := mcp.Namespace(e.Name); ns != "" {
+					readyCh := make(chan error)
+					rt.RegisterPendingNamespace(ns, readyCh)
+					pendingCleanup = append(pendingCleanup, func() {
+						close(readyCh)
+						rt.ClearPendingNamespace(ns)
+					})
+				}
+			}
 			mu.Unlock()
+			defer func() {
+				for _, settle := range pendingCleanup {
+					settle()
+				}
+			}()
 
 			connected, _ := newMgr.ConnectAll(cCtx)
 

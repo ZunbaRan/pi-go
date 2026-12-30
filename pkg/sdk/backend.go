@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -53,6 +55,7 @@ type Event struct {
 	ToolID  string
 	Args    string
 	Result  string
+	Details any
 	IsError bool
 	Aborted bool
 	Status  Status
@@ -94,6 +97,7 @@ type Config struct {
 	// TrimToolPrefix optionally strips a namespace prefix (e.g. "mcp__lite__") on ToolStart/ToolEnd events.
 	TrimToolPrefix            string
 	SkipRemainingToolsOnSteer bool
+	MaxTurns                  int
 	Logf                      func(format string, args ...any)
 }
 
@@ -140,7 +144,8 @@ func (b *Backend) startLocked(ctx context.Context) error {
 	b.setStatusLocked(Starting)
 
 	var extraMCP []mcp.ServerEntry
-	for name, srv := range b.cfg.InMemoryMCPServers {
+	for _, name := range slices.Sorted(maps.Keys(b.cfg.InMemoryMCPServers)) {
+		srv := b.cfg.InMemoryMCPServers[name]
 		if srv == nil {
 			continue
 		}
@@ -188,6 +193,7 @@ func (b *Backend) startLocked(ctx context.Context) error {
 		StreamFn:             b.cfg.StreamFn,
 		Registry:                  b.cfg.Registry,
 		SkipRemainingToolsOnSteer: b.cfg.SkipRemainingToolsOnSteer,
+		MaxTurns:                  b.cfg.MaxTurns,
 		Env:                       envCopy,
 	}
 
@@ -270,6 +276,7 @@ func (b *Backend) handleSessionEvent(sev runtime.SessionEvent) {
 				toolName = strings.TrimPrefix(toolName, b.cfg.TrimToolPrefix)
 			}
 			resText := ""
+			var resDetails any
 			if ev.Result != nil {
 				var sb strings.Builder
 				for _, c := range ev.Result.Content {
@@ -278,12 +285,14 @@ func (b *Backend) handleSessionEvent(sev runtime.SessionEvent) {
 					}
 				}
 				resText = clipStr(sb.String(), 4000)
+				resDetails = ev.Result.Details
 			}
 			b.emit(Event{
 				Kind:    ToolEnd,
 				Tool:    toolName,
 				ToolID:  ev.ToolCallID,
 				Result:  resText,
+				Details: resDetails,
 				IsError: ev.IsError,
 			})
 		}
@@ -337,6 +346,29 @@ func (b *Backend) Prompt(text string) error {
 			OnPreflight: func(_ runtime.PromptDisposition) {
 				preflightCh <- nil
 			},
+		})
+		select {
+		case preflightCh <- err:
+		default:
+		}
+	}()
+	return <-preflightCh
+}
+
+// Continue resumes an interrupted session branch whose tail ends with a RoleUser
+// or RoleToolResult message without appending a duplicate user prompt.
+func (b *Backend) Continue() error {
+	b.mu.Lock()
+	rt := b.rt
+	st := b.status
+	b.mu.Unlock()
+	if st == Offline || rt == nil {
+		return errors.New("agent is offline")
+	}
+	preflightCh := make(chan error, 1)
+	go func() {
+		err := rt.Continue(context.Background(), func() {
+			preflightCh <- nil
 		})
 		select {
 		case preflightCh <- err:

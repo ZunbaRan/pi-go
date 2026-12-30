@@ -154,14 +154,16 @@ func NewReadToolWithOptions(defaultCwd string, autoResizeImages bool) agent.Tool
 				for _, h := range proc.Hints {
 					note += "\n" + h
 				}
+				var imgDetails any
 				if callCtx != nil && callCtx.Model.ID != "" && !callCtx.Model.SupportsImages() {
-					note += "\n[Current model does not support images. The image will be omitted from this request.]"
+					imgDetails = map[string]any{"imageUnsupportedByModel": callCtx.Model.ID}
 				}
 				return agent.ToolResult{
 					Content: []ai.ContentBlock{
 						ai.TextBlock(note),
 						ai.ImageBlock(proc.Data, proc.MIMEType),
 					},
+					Details: imgDetails,
 					StructuredContent: map[string]any{
 						"type":     "image",
 						"data":     proc.Data,
@@ -250,6 +252,12 @@ func NewWriteTool(defaultCwd string) agent.Tool {
 			},
 			"required": []any{"path", "content"},
 		},
+		Subject: func(args map[string]any, _ agent.ToolCallOutcome) map[string]any {
+			if p, _ := args["path"].(string); strings.TrimSpace(p) != "" {
+				return map[string]any{"path": p}
+			}
+			return nil
+		},
 		Execute: func(ctx context.Context, _ string, params map[string]any, _ agent.ToolUpdateCallback, callCtx *agent.ToolCallContext) (agent.ToolResult, error) {
 			rawPath, _ := params["path"].(string)
 			content, _ := params["content"].(string)
@@ -265,7 +273,7 @@ func NewWriteTool(defaultCwd string) agent.Tool {
 				if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
 					return agent.ToolResult{}, err
 				}
-				if err := os.WriteFile(absPath, []byte(content), 0o644); err != nil {
+				if err := WriteFileAtomic(absPath, []byte(content), 0o644); err != nil {
 					return agent.ToolResult{}, err
 				}
 				return agent.TextToolResult(fmt.Sprintf("Successfully wrote to %s", rawPath)), nil
@@ -548,6 +556,12 @@ func NewEditTool(defaultCwd string) agent.Tool {
 			"required": []any{"path", "edits"},
 		},
 		PrepareArguments: prepareEditArgs,
+		Subject: func(args map[string]any, _ agent.ToolCallOutcome) map[string]any {
+			if p, _ := args["path"].(string); strings.TrimSpace(p) != "" {
+				return map[string]any{"path": p}
+			}
+			return nil
+		},
 		Execute: func(ctx context.Context, _ string, params map[string]any, _ agent.ToolUpdateCallback, callCtx *agent.ToolCallContext) (agent.ToolResult, error) {
 			rawPath, _ := params["path"].(string)
 			rawEdits, _ := params["edits"].([]any)
@@ -1038,16 +1052,28 @@ func DefaultCodingTools(cwd string) []agent.Tool {
 	}
 }
 
+// OrderedBuiltinTools returns all 8 built-in tools in canonical deterministic order,
+// ensuring identical tool declaration & <tools>/<rules> prompt ordering across runs
+// for 100% Prefix KV-Cache stability.
+func OrderedBuiltinTools(cwd string) []agent.Tool {
+	return []agent.Tool{
+		NewReadTool(cwd),
+		NewBashTool(cwd),
+		NewPowerShellTool(cwd),
+		NewEditTool(cwd),
+		NewWriteTool(cwd),
+		NewGrepTool(cwd),
+		NewFindTool(cwd),
+		NewLsTool(cwd),
+	}
+}
+
 // AllBuiltinTools returns all 8 built-in tools keyed by name.
 func AllBuiltinTools(cwd string) map[string]agent.Tool {
-	return map[string]agent.Tool{
-		"read":       NewReadTool(cwd),
-		"bash":       NewBashTool(cwd),
-		"powershell": NewPowerShellTool(cwd),
-		"edit":       NewEditTool(cwd),
-		"write":      NewWriteTool(cwd),
-		"grep":       NewGrepTool(cwd),
-		"find":       NewFindTool(cwd),
-		"ls":         NewLsTool(cwd),
+	list := OrderedBuiltinTools(cwd)
+	out := make(map[string]agent.Tool, len(list))
+	for _, t := range list {
+		out[t.Name] = t
 	}
+	return out
 }

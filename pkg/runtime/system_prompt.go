@@ -316,9 +316,16 @@ func BuildSystemPromptSections(opts SystemPromptOptions) (orderedKeys []string, 
 	if opts.Cwd != "" {
 		put("cwd", filepath.ToSlash(opts.Cwd))
 	}
-	for k, v := range opts.CustomSections {
-		if v != "" && k != "preamble" {
-			put(k, v)
+	if len(opts.CustomSections) > 0 {
+		customKeys := make([]string, 0, len(opts.CustomSections))
+		for k, v := range opts.CustomSections {
+			if v != "" && k != "preamble" {
+				customKeys = append(customKeys, k)
+			}
+		}
+		slices.Sort(customKeys)
+		for _, k := range customKeys {
+			put(k, opts.CustomSections[k])
 		}
 	}
 	return keys, sections

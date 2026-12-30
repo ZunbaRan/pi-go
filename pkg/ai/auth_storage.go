@@ -208,9 +208,10 @@ func parseAuthEntry(raw json.RawMessage) (authEntry, error) {
 
 // authCoordinator serializes work on one auth.json across every AuthStorage in the process.
 type authCoordinator struct {
-	writeMu   sync.Mutex // held for each reload-modify-write
-	refreshMu sync.Mutex // guards refresh
+	writeMu   sync.Mutex     // held for each reload-modify-write
+	refreshMu sync.Mutex     // guards refresh
 	refresh   map[string]*sync.Mutex
+	inflight  sync.WaitGroup // tracks in-flight OAuth refreshes & disk writes for clean exit Flush
 }
 
 func (c *authCoordinator) refreshLock(providerID string) *sync.Mutex {
@@ -622,6 +623,10 @@ func (s *AuthStorage) refreshRejected(ctx context.Context, providerID, rejected 
 // unusable despite its expiry; if the stored token is already a different, unexpired one,
 // that one is returned without another refresh.
 func (s *AuthStorage) refreshOAuth(ctx context.Context, providerID, rejected string) (string, bool, error) {
+	if s.coord != nil {
+		s.coord.inflight.Add(1)
+		defer s.coord.inflight.Done()
+	}
 	lock := s.coord.refreshLock(providerID)
 	lock.Lock()
 	defer lock.Unlock()
@@ -657,7 +662,11 @@ func (s *AuthStorage) refreshOAuth(ctx context.Context, providerID, rejected str
 	if refresher == nil {
 		return "", true, fmt.Errorf("stored OAuth token for %q %s and no OAuth refresher is registered", providerID, state)
 	}
-	refreshed, err := refresher(ctx, cloneCredential(cred))
+	// Once a refresh starts, detach from short-lived request cancellation so a
+	// rotated single-use refresh token is never discarded before persisting to auth.json.
+	refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancelRefresh()
+	refreshed, err := refresher(refreshCtx, cloneCredential(cred))
 	if err != nil {
 		return "", true, err
 	}
@@ -754,6 +763,27 @@ func (s *AuthStorage) Set(providerID string, cred Credential) error {
 // RemoveOAuth signs providerID out of OAuth, keeping (and activating) any stored API key.
 func (s *AuthStorage) RemoveOAuth(providerID string) error {
 	return s.removeSlot(providerID, CredentialOAuth)
+}
+
+// Flush waits for any in-flight OAuth token refreshes and auth.json writes on
+// this credential store's coordinator to finish, or until ctx expires.
+func (s *AuthStorage) Flush(ctx context.Context) error {
+	if s == nil || s.coord == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		s.coord.inflight.Wait()
+		s.coord.writeMu.Lock()
+		s.coord.writeMu.Unlock()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // RemoveAPIKey removes providerID's API key, keeping (and activating) any OAuth sign-in.

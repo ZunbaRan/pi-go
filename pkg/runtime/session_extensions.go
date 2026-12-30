@@ -531,7 +531,7 @@ func (rt *SessionRuntime) SendCustomMessage(ctx context.Context, msg extensions.
 
 		// Run asynchronously when invoked from background extensions so callers never deadlock
 		go func() {
-			_ = rt.executeClaimedRun(outerCtx, cancelOuter, settledCh, appMsg.TextContent(), nil, appMsg)
+			_ = rt.executeClaimedRun(outerCtx, cancelOuter, settledCh, appMsg.TextContent(), nil, &appMsg)
 		}()
 		return nil
 	}

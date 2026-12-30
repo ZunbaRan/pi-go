@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // APIDriver implements a wire protocol (e.g. "openai-completions", "openai-responses",
@@ -40,9 +41,11 @@ type Provider struct {
 	Headers    map[string]string // Optional provider-level headers
 	// SessionHeader optionally names a header that carries the session ID, for providers that
 	// route by conversation. A random ID is sent when the caller has none.
-	SessionHeader string
-	Models        []Model
-	ResolveKey    func(env map[string]string) string
+	SessionHeader    string
+	Models           []Model
+	ClassifierModels []Model
+	ImageModels      []Model
+	ResolveKey       func(env map[string]string) string
 	HasAuth       func(env map[string]string) bool // Optional non-key auth probe (e.g. official agy acp CLI sign-in)
 }
 
@@ -136,22 +139,28 @@ func isEnvVarName(s string) bool {
 
 // Registry manages registered APIDrivers, Providers, AuthStorage, and VirtualModels.
 type Registry struct {
-	mu            sync.RWMutex
-	drivers       map[string]APIDriver
-	providers     map[string]*Provider
-	order         []string
-	authStorage   *AuthStorage
-	virtualModels map[string][]VirtualModelDefinition
-	oauthOrigins  map[string][]string // extra origins allowed by AllowOAuthOrigin
+	mu                sync.RWMutex
+	drivers           map[string]APIDriver
+	classifierDrivers map[string]ClassifierDriver
+	imageDrivers      map[string]ImageDriver
+	providers         map[string]*Provider
+	order             []string
+	authStorage       *AuthStorage
+	virtualModels     map[string][]VirtualModelDefinition
+	oauthOrigins      map[string][]string // extra origins allowed by AllowOAuthOrigin
 }
 
-// NewRegistry creates an empty Registry.
+// NewRegistry creates an empty Registry with built-in decision (classifier) and image protocol drivers pre-registered.
 func NewRegistry() *Registry {
-	return &Registry{
-		drivers:       make(map[string]APIDriver),
-		providers:     make(map[string]*Provider),
-		virtualModels: make(map[string][]VirtualModelDefinition),
+	r := &Registry{
+		drivers:           make(map[string]APIDriver),
+		classifierDrivers: make(map[string]ClassifierDriver),
+		imageDrivers:      make(map[string]ImageDriver),
+		providers:         make(map[string]*Provider),
+		virtualModels:     make(map[string][]VirtualModelDefinition),
 	}
+	registerBuiltinDecisionAndImageDrivers(r)
+	return r
 }
 
 // Clone creates an independent copy of r so per-session models.json overrides
@@ -164,11 +173,19 @@ func (r *Registry) Clone() *Registry {
 	for k, d := range r.drivers {
 		cp.drivers[k] = d
 	}
+	for k, d := range r.classifierDrivers {
+		cp.classifierDrivers[k] = d
+	}
+	for k, d := range r.imageDrivers {
+		cp.imageDrivers[k] = d
+	}
 	for _, id := range r.order {
 		if p, ok := r.providers[id]; ok {
 			pCopy := *p
 			pCopy.EnvKeys = append([]string(nil), p.EnvKeys...)
 			pCopy.Models = append([]Model(nil), p.Models...)
+			pCopy.ClassifierModels = append([]Model(nil), p.ClassifierModels...)
+			pCopy.ImageModels = append([]Model(nil), p.ImageModels...)
 			if p.AuthHeader != nil {
 				pCopy.AuthHeader = BoolPtr(*p.AuthHeader)
 			}
@@ -233,17 +250,23 @@ func (r *Registry) CloseSession(sessionID string) {
 	}
 }
 
-// Close shuts down any io.Closer APIDrivers owned by r.
+// Close flushes any in-flight OAuth credential writes and shuts down any io.Closer APIDrivers owned by r.
 func (r *Registry) Close() error {
 	if r == nil {
 		return nil
 	}
 	r.mu.RLock()
+	authStore := r.authStorage
 	drivers := make([]APIDriver, 0, len(r.drivers))
 	for _, d := range r.drivers {
 		drivers = append(drivers, d)
 	}
 	r.mu.RUnlock()
+	if authStore != nil {
+		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = authStore.Flush(flushCtx)
+		cancel()
+	}
 	var firstErr error
 	for _, d := range drivers {
 		if c, ok := d.(interface{ Close() error }); ok {
@@ -259,13 +282,13 @@ func (r *Registry) Close() error {
 func (r *Registry) RegisterProvider(p Provider) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	normModels := make([]Model, len(p.Models))
-	for i, m := range p.Models {
+	normOne := func(m Model, kind ModelType, fallbackAPI string) Model {
+		m.Type = kind
 		if m.Provider == "" {
 			m.Provider = p.ID
 		}
 		if m.API == "" {
-			m.API = p.API
+			m.API = fallbackAPI
 		}
 		if m.BaseURL == "" {
 			m.BaseURL = p.BaseURL
@@ -279,9 +302,30 @@ func (r *Registry) RegisterProvider(p Provider) {
 		if p.AuthHeader != nil && (m.Compat == nil || m.Compat.AuthHeader == nil) {
 			m.Compat = MergeCompat(&Compat{AuthHeader: BoolPtr(*p.AuthHeader)}, m.Compat)
 		}
-		normModels[i] = m
+		return m
 	}
-	p.Models = normModels
+	var chatModels []Model
+	classifierModels := make([]Model, 0, len(p.ClassifierModels))
+	imageModels := make([]Model, 0, len(p.ImageModels))
+	for _, m := range p.Models {
+		switch m.EffectiveType() {
+		case ModelTypeClassifier:
+			classifierModels = append(classifierModels, normOne(m, ModelTypeClassifier, ""))
+		case ModelTypeImage:
+			imageModels = append(imageModels, normOne(m, ModelTypeImage, ""))
+		default:
+			chatModels = append(chatModels, normOne(m, ModelTypeChat, p.API))
+		}
+	}
+	for _, m := range p.ClassifierModels {
+		classifierModels = append(classifierModels, normOne(m, ModelTypeClassifier, ""))
+	}
+	for _, m := range p.ImageModels {
+		imageModels = append(imageModels, normOne(m, ModelTypeImage, ""))
+	}
+	p.Models = chatModels
+	p.ClassifierModels = classifierModels
+	p.ImageModels = imageModels
 	if _, exists := r.providers[p.ID]; !exists {
 		r.order = append(r.order, p.ID)
 	}
@@ -934,18 +978,22 @@ type modelOverrideJSON struct {
 	Compat           *Compat           `json:"compat"`
 }
 
-// modelsJSONFile matches Pi's <agentDir>/models.json schema (including provider-level compat, authHeader, reasoningEfforts & modelOverrides).
+// modelsJSONFile matches Pi's <agentDir>/models.json schema (including provider-level compat, authHeader,
+// reasoningEfforts, modelOverrides, classifierModelOverrides, imageModelOverrides, and model "type").
 type modelsJSONFile struct {
 	Providers map[string]struct {
-		Name           string                       `json:"name"`
-		BaseURL        string                       `json:"baseUrl"`
-		API            string                       `json:"api"`
-		APIKey         string                       `json:"apiKey"`
-		AuthHeader     *bool                        `json:"authHeader"`
-		Headers        map[string]string            `json:"headers"`
-		Compat         *Compat                      `json:"compat"`
-		ModelOverrides map[string]modelOverrideJSON `json:"modelOverrides"`
-		Models         []struct {
+		Name                     string                       `json:"name"`
+		BaseURL                  string                       `json:"baseUrl"`
+		API                      string                       `json:"api"`
+		APIKey                   string                       `json:"apiKey"`
+		AuthHeader               *bool                        `json:"authHeader"`
+		Headers                  map[string]string            `json:"headers"`
+		Compat                   *Compat                      `json:"compat"`
+		ModelOverrides           map[string]modelOverrideJSON `json:"modelOverrides"`
+		ClassifierModelOverrides map[string]modelOverrideJSON `json:"classifierModelOverrides"`
+		ImageModelOverrides      map[string]modelOverrideJSON `json:"imageModelOverrides"`
+		Models                   []struct {
+			Type             string            `json:"type"`
 			ID               string            `json:"id"`
 			Name             string            `json:"name"`
 			Label            string            `json:"label"`
@@ -1127,8 +1175,11 @@ func (r *Registry) LoadModelsJSON(path string) error {
 		if baseURL == "" && hasExisting {
 			baseURL = existing.BaseURL
 		}
-		var models []Model
-		existingByID := make(map[string]Model)
+		type typedModelKey struct {
+			kind ModelType
+			id   string
+		}
+		existingByKey := make(map[typedModelKey]Model)
 		if hasExisting {
 			for _, em := range existing.Models {
 				if baseURL != "" {
@@ -1138,24 +1189,72 @@ func (r *Registry) LoadModelsJSON(path string) error {
 				if ov, hasOv := cfg.ModelOverrides[em.ID]; hasOv {
 					em = applyModelOverride(em, ov)
 				}
-				existingByID[em.ID] = em
+				em.Type = ModelTypeChat
+				existingByKey[typedModelKey{ModelTypeChat, em.ID}] = em
+			}
+			for _, em := range existing.ClassifierModels {
+				if baseURL != "" {
+					em.BaseURL = baseURL
+				}
+				em.Compat = MergeCompat(em.Compat, cfg.Compat)
+				if ov, hasOv := cfg.ClassifierModelOverrides[em.ID]; hasOv {
+					em = applyModelOverride(em, ov)
+				}
+				em.Type = ModelTypeClassifier
+				existingByKey[typedModelKey{ModelTypeClassifier, em.ID}] = em
+			}
+			for _, em := range existing.ImageModels {
+				if baseURL != "" {
+					em.BaseURL = baseURL
+				}
+				em.Compat = MergeCompat(em.Compat, cfg.Compat)
+				if ov, hasOv := cfg.ImageModelOverrides[em.ID]; hasOv {
+					em = applyModelOverride(em, ov)
+				}
+				em.Type = ModelTypeImage
+				existingByKey[typedModelKey{ModelTypeImage, em.ID}] = em
 			}
 		}
+
+		var models []Model
+		var classifierModels []Model
+		var imageModels []Model
 		if hasExisting && len(cfg.Models) == 0 {
 			for _, em := range existing.Models {
-				models = append(models, existingByID[em.ID])
+				models = append(models, existingByKey[typedModelKey{ModelTypeChat, em.ID}])
+			}
+			for _, em := range existing.ClassifierModels {
+				classifierModels = append(classifierModels, existingByKey[typedModelKey{ModelTypeClassifier, em.ID}])
+			}
+			for _, em := range existing.ImageModels {
+				imageModels = append(imageModels, existingByKey[typedModelKey{ModelTypeImage, em.ID}])
 			}
 		} else {
-			overridden := make(map[string]bool, len(cfg.Models))
-			customModels := make([]Model, 0, len(cfg.Models))
+			overridden := make(map[typedModelKey]bool, len(cfg.Models))
+			customByType := map[ModelType][]Model{}
 			for _, cm := range cfg.Models {
-				prev, hasPrev := existingByID[cm.ID]
+				mKind := ModelTypeChat
+				switch strings.TrimSpace(cm.Type) {
+				case "", "chat":
+					mKind = ModelTypeChat
+				case "classifier":
+					mKind = ModelTypeClassifier
+				case "image":
+					mKind = ModelTypeImage
+				default:
+					problems = append(problems, fmt.Errorf("provider %q model %q: unsupported model type %q", id, cm.ID, cm.Type))
+					continue
+				}
+				key := typedModelKey{mKind, cm.ID}
+				prev, hasPrev := existingByKey[key]
 				// Settings left out come from the built-in model being overridden, else from
 				// what is known about the model ID.
 				known := prev
 				if !hasPrev {
-					known = Model{ID: cm.ID}
-					FillModelDefaults(&known)
+					known = Model{ID: cm.ID, Type: mKind}
+					if mKind == ModelTypeChat {
+						FillModelDefaults(&known)
+					}
 				}
 				ctxWin := cm.ContextWindow
 				if ctxWin <= 0 {
@@ -1176,22 +1275,30 @@ func (r *Registry) LoadModelsJSON(path string) error {
 				if cm.Cost != nil {
 					cost = *cm.Cost
 				}
-				mAPI := cm.API
+				mAPI := strings.TrimSpace(cm.API)
 				if mAPI == "" {
 					if hasPrev && prev.API != "" {
 						mAPI = prev.API
-					} else {
+					} else if mKind == ModelTypeChat {
 						mAPI = api
 					}
 				}
+				if vErr := r.ValidateModelTypeAPI(mKind, mAPI); vErr != nil {
+					problems = append(problems, fmt.Errorf("provider %q model %q: %w", id, cm.ID, vErr))
+					continue
+				}
 				mBase := cm.BaseURL
 				if mBase == "" {
-					mBase = baseURL
+					if hasPrev && prev.BaseURL != "" && cfg.BaseURL == "" {
+						mBase = prev.BaseURL
+					} else {
+						mBase = baseURL
+					}
 				}
 				var baseCompat *Compat
 				if hasPrev {
 					baseCompat = MergeCompat(prev.Compat, cfg.Compat)
-				} else if hasExisting && len(existing.Models) > 0 {
+				} else if hasExisting && len(existing.Models) > 0 && mKind == ModelTypeChat {
 					baseCompat = MergeCompat(existing.Models[0].Compat, cfg.Compat)
 				} else {
 					baseCompat = MergeCompat(CustomCompatDefaults(mAPI, mBase), cfg.Compat)
@@ -1228,6 +1335,7 @@ func (r *Registry) LoadModelsJSON(path string) error {
 				}
 
 				built := Model{
+					Type:             mKind,
 					ID:               cm.ID,
 					Name:             cm.Name,
 					Label:            label,
@@ -1244,40 +1352,65 @@ func (r *Registry) LoadModelsJSON(path string) error {
 					Headers:          cm.Headers,
 					Compat:           compat,
 				}
-				if ov, hasOv := cfg.ModelOverrides[cm.ID]; hasOv {
-					built = applyModelOverride(built, ov)
+				switch mKind {
+				case ModelTypeClassifier:
+					if ov, hasOv := cfg.ClassifierModelOverrides[cm.ID]; hasOv {
+						built = applyModelOverride(built, ov)
+					}
+				case ModelTypeImage:
+					if ov, hasOv := cfg.ImageModelOverrides[cm.ID]; hasOv {
+						built = applyModelOverride(built, ov)
+					}
+				default:
+					if ov, hasOv := cfg.ModelOverrides[cm.ID]; hasOv {
+						built = applyModelOverride(built, ov)
+					}
 				}
-				overridden[cm.ID] = true
-				customModels = append(customModels, built)
+				overridden[key] = true
+				customByType[mKind] = append(customByType[mKind], built)
 			}
-			if hasExisting {
-				for _, em := range existing.Models {
-					if overridden[em.ID] {
-						for _, cust := range customModels {
+			mergeTypeList := func(kind ModelType, orig []Model) []Model {
+				customs := customByType[kind]
+				if !hasExisting {
+					return customs
+				}
+				var merged []Model
+				for _, em := range orig {
+					k := typedModelKey{kind, em.ID}
+					if overridden[k] {
+						for _, cust := range customs {
 							if cust.ID == em.ID {
-								models = append(models, cust)
+								merged = append(merged, cust)
 								break
 							}
 						}
 					} else {
-						models = append(models, existingByID[em.ID])
+						merged = append(merged, existingByKey[k])
 					}
 				}
-				for _, cust := range customModels {
+				for _, cust := range customs {
 					already := false
-					for _, em := range existing.Models {
+					for _, em := range orig {
 						if em.ID == cust.ID {
 							already = true
 							break
 						}
 					}
 					if !already {
-						models = append(models, cust)
+						merged = append(merged, cust)
 					}
 				}
-			} else {
-				models = customModels
+				return merged
 			}
+			var origChat, origClassifier, origImage []Model
+			if hasExisting {
+				origChat = existing.Models
+				origClassifier = existing.ClassifierModels
+				origImage = existing.ImageModels
+			}
+			models = mergeTypeList(ModelTypeChat, origChat)
+			classifierModels = mergeTypeList(ModelTypeClassifier, origClassifier)
+			imageModels = mergeTypeList(ModelTypeImage, origImage)
 		}
 		var envKeys []string
 		if hasExisting {
@@ -1306,17 +1439,19 @@ func (r *Registry) LoadModelsJSON(path string) error {
 			resolveKeyFn = existing.ResolveKey
 		}
 		r.RegisterProvider(Provider{
-			ID:         id,
-			Name:       provName,
-			BaseURL:    baseURL,
-			API:        api,
-			EnvKeys:    envKeys,
-			StaticKey:  staticKey,
-			AuthHeader: authHeader,
-			Headers:    cfg.Headers,
-			Models:     models,
-			ResolveKey: resolveKeyFn,
-			HasAuth:    hasAuthFn,
+			ID:               id,
+			Name:             provName,
+			BaseURL:          baseURL,
+			API:              api,
+			EnvKeys:          envKeys,
+			StaticKey:        staticKey,
+			AuthHeader:       authHeader,
+			Headers:          cfg.Headers,
+			Models:           models,
+			ClassifierModels: classifierModels,
+			ImageModels:      imageModels,
+			ResolveKey:       resolveKeyFn,
+			HasAuth:          hasAuthFn,
 		})
 	}
 	return errors.Join(problems...)

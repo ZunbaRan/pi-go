@@ -492,9 +492,28 @@ func executeShellInternal(
 		}, errors.New("aborted")
 	}
 	if timedOut.Load() {
+		var exitedPtr *int
+		if !pipeNotClosed.Load() {
+			// Shell itself timed out before exiting.
+		} else {
+			ec := 0
+			if waitErr != nil {
+				var exitErr *exec.ExitError
+				if errors.As(waitErr, &exitErr) {
+					ec = exitErr.ExitCode()
+					if ec < 0 {
+						ec = 1
+					}
+				} else {
+					ec = 1
+				}
+			}
+			exitedPtr = &ec
+		}
 		return shellExecReport{
 			result: BashResult{
 				Output:              snap.Content,
+				ExitCode:            exitedPtr,
 				Cancelled:           true,
 				Truncated:           snap.Truncation.Truncated,
 				FullOutputPath:      snap.FullOutputPath,
@@ -727,10 +746,14 @@ func makeShellTool(name, shellName, snippet string, guidelines []string, default
 				}
 				if strings.HasPrefix(err.Error(), "timeout:") {
 					secs := err.Error()[len("timeout:"):]
-					if body != "" {
-						return agent.ToolResult{}, fmt.Errorf("%s\n\nCommand timed out after %s seconds", body, secs)
+					msg := fmt.Sprintf("Command timed out after %s seconds", secs)
+					if res.ExitCode != nil {
+						msg = fmt.Sprintf("Command timed out after %s seconds (shell exited with code %d after %.1fs while background child held output open)", secs, *res.ExitCode, rep.wallSecs)
 					}
-					return agent.ToolResult{}, fmt.Errorf("Command timed out after %s seconds", secs)
+					if body != "" {
+						return agent.ToolResult{}, fmt.Errorf("%s\n\n%s", body, msg)
+					}
+					return agent.ToolResult{}, errors.New(msg)
 				}
 				return agent.ToolResult{}, err
 			}
@@ -739,22 +762,26 @@ func makeShellTool(name, shellName, snippet string, guidelines []string, default
 			if res.ExitCode != nil {
 				exitCode = *res.ExitCode
 			}
-			structOut := res.Output
-			structTrunc := res.Truncated
-			if rep.accum != nil {
-				structOut, structTrunc = rep.accum.ReadFullOutput(structuredOutputMaxBytes)
-			}
-			sc := map[string]any{
-				"output":            structOut,
-				"truncated":         structTrunc,
-				"exit_code":         exitCode,
-				"wall_time_seconds": rep.wallSecs,
-			}
-			if structTrunc && res.FullOutputPath != "" {
-				sc["full_output_path"] = res.FullOutputPath
-			}
-			if res.OutputPipeNotClosed {
-				sc["output_pipe_not_closed"] = true
+			var sc any
+			if callCtx == nil || callCtx.Caller != "model" {
+				structOut := res.Output
+				structTrunc := res.Truncated
+				if rep.accum != nil {
+					structOut, structTrunc = rep.accum.ReadFullOutput(structuredOutputMaxBytes)
+				}
+				scMap := map[string]any{
+					"output":            structOut,
+					"truncated":         structTrunc,
+					"exit_code":         exitCode,
+					"wall_time_seconds": rep.wallSecs,
+				}
+				if structTrunc && res.FullOutputPath != "" {
+					scMap["full_output_path"] = res.FullOutputPath
+				}
+				if res.OutputPipeNotClosed {
+					scMap["output_pipe_not_closed"] = true
+				}
+				sc = scMap
 			}
 
 			outText, details := formatBody("(no output)")

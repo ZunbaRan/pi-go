@@ -78,12 +78,14 @@ type SandboxGlobal struct {
 
 // SandboxRunConfig configures one QuickJS script run.
 type SandboxRunConfig struct {
-	Code             string
-	Tools            []SandboxTool
-	Globals          []SandboxGlobal
-	Store            map[string]any // initial key -> value
-	Timeout          time.Duration
-	MemoryLimitBytes uint32
+	Code              string
+	Tools             []SandboxTool
+	Globals           []SandboxGlobal
+	Store             map[string]any // initial key -> value
+	PendingNamespaces []string
+	ExecutePending    func(ctx context.Context, targetName string, args any) (any, error)
+	Timeout           time.Duration
+	MemoryLimitBytes  uint32
 }
 
 type vmEngine struct {
@@ -626,6 +628,11 @@ func RunSandbox(parentCtx context.Context, cfg SandboxRunConfig) SandboxResult {
 	toolsJSON, _ := json.Marshal(wireTools)
 	globalsJSON, _ := json.Marshal(wireGlobals)
 	storeJSON, _ := json.Marshal(wireStore)
+	pendingList := cfg.PendingNamespaces
+	if pendingList == nil {
+		pendingList = []string{}
+	}
+	pendingJSON, _ := json.Marshal(pendingList)
 
 	var (
 		outputs    []SandboxOutputItem
@@ -683,6 +690,8 @@ func RunSandbox(parentCtx context.Context, cfg SandboxRunConfig) SandboxResult {
 				if isTool {
 					if tl, ok := toolsByName[targetName]; ok && tl.Execute != nil {
 						val, callErr = tl.Execute(execCtx, parsedArgs)
+					} else if cfg.ExecutePending != nil {
+						val, callErr = cfg.ExecutePending(execCtx, targetName, parsedArgs)
 					} else {
 						callErr = fmt.Errorf("Tool %q not found", targetName)
 					}
@@ -820,10 +829,12 @@ func RunSandbox(parentCtx context.Context, cfg SandboxRunConfig) SandboxResult {
 	toolsStrPtr, _ := vm.newJSString(string(toolsJSON))
 	globalsStrPtr, _ := vm.newJSString(string(globalsJSON))
 	storeStrPtr, _ := vm.newJSString(string(storeJSON))
-	apiPtr, sErr := vm.call(preludeFnPtr, vm.undefPtr, bridgeFnPtr, toolsStrPtr, globalsStrPtr, storeStrPtr)
+	pendingStrPtr, _ := vm.newJSString(string(pendingJSON))
+	apiPtr, sErr := vm.call(preludeFnPtr, vm.undefPtr, bridgeFnPtr, toolsStrPtr, globalsStrPtr, storeStrPtr, pendingStrPtr)
 	vm.freeVal(toolsStrPtr)
 	vm.freeVal(globalsStrPtr)
 	vm.freeVal(storeStrPtr)
+	vm.freeVal(pendingStrPtr)
 	if sErr != nil {
 		return SandboxResult{Error: classifyAbortOrErr(*sErr)}
 	}

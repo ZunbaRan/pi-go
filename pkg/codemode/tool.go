@@ -20,20 +20,62 @@ import (
 
 // CallRecord tracks a nested tool call executed by a Codemode script.
 type CallRecord struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Args       string `json:"args,omitempty"`
-	Status     string `json:"status"` // "running", "ok", "error", "cancelled"
-	Error      string `json:"error,omitempty"`
-	DurationMs int64  `json:"durationMs,omitempty"`
+	ID         string         `json:"id"`
+	Name       string         `json:"name"`
+	Args       string         `json:"args,omitempty"`
+	Subject    map[string]any `json:"subject,omitempty"`
+	Status     string         `json:"status"` // "running", "ok", "error", "cancelled"
+	Error      string         `json:"error,omitempty"`
+	DurationMs int64          `json:"durationMs,omitempty"`
 }
 
-// ToolOptions hooks Codemode into session branch store persistence and dynamic tool listing.
+// ToolOptions hooks Codemode into session branch store persistence, dynamic tool listing,
+// pending MCP namespaces, and decision/image model APIs.
 type ToolOptions struct {
-	ReadStore      func() map[string]any
-	WriteStore     func(writes SandboxStoreWrites)
-	GetListedTools func() []agent.Tool
-	InlineBudget   int
+	ReadStore            func() map[string]any
+	WriteStore           func(writes SandboxStoreWrites)
+	GetListedTools       func() []agent.Tool
+	PendingNamespaces    func() []string
+	WaitPendingNamespace func(ctx context.Context, namespace string) ([]agent.Tool, error)
+	Registry             *ai.Registry
+	GetEnv               func() map[string]string
+	InlineBudget         int
+}
+
+func boundedSubject(tool agent.Tool, args map[string]any, outcome agent.ToolCallOutcome) map[string]any {
+	if tool.Subject == nil {
+		return nil
+	}
+	var sub map[string]any
+	func() {
+		defer func() {
+			if recover() != nil {
+				sub = nil
+			}
+		}()
+		sub = tool.Subject(args, outcome)
+	}()
+	if len(sub) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(sub)
+	if err != nil || len(b) > 1024 {
+		return nil
+	}
+	return sub
+}
+
+func addUsage(dst *ai.Usage, src ai.Usage) {
+	dst.Input += src.Input
+	dst.Output += src.Output
+	dst.CacheRead += src.CacheRead
+	dst.CacheWrite += src.CacheWrite
+	dst.TotalTokens += src.TotalTokens
+	dst.Cost.Input += src.Cost.Input
+	dst.Cost.Output += src.Cost.Output
+	dst.Cost.CacheRead += src.Cost.CacheRead
+	dst.Cost.CacheWrite += src.Cost.CacheWrite
+	dst.Cost.Total += src.Cost.Total
 }
 
 // ReadStore reconstructs key->value store state from `codemode-store` custom entries along branch.
@@ -92,6 +134,18 @@ func NewTool(opts ToolOptions) agent.Tool {
 			started := time.Now()
 			var callsMu sync.Mutex
 			var calls []CallRecord
+			var extraUsage ai.Usage
+			var hasExtraUsage bool
+
+			recordUsage := func(u *ai.Usage) {
+				if u == nil {
+					return
+				}
+				callsMu.Lock()
+				addUsage(&extraUsage, *u)
+				hasExtraUsage = true
+				callsMu.Unlock()
+			}
 
 			snapshotDetails := func() map[string]any {
 				callsMu.Lock()
@@ -164,12 +218,15 @@ func NewTool(opts ToolOptions) agent.Tool {
 						callStart := time.Now()
 						outcome, execErr := callCtx.ExecuteTool(tCtx, toolCopy.Name, argsMap)
 						dur := time.Since(callStart).Milliseconds()
+						recordUsage(outcome.Result.Usage)
+						subj := boundedSubject(toolCopy, argsMap, outcome)
 
 						callsMu.Lock()
 						if outcome.ToolCall.ID != "" {
 							calls[recIdx].ID = outcome.ToolCall.ID
 						}
 						calls[recIdx].DurationMs = dur
+						calls[recIdx].Subject = subj
 						if execErr != nil || outcome.IsError {
 							if tCtx.Err() != nil {
 								calls[recIdx].Status = "cancelled"
@@ -201,6 +258,126 @@ func NewTool(opts ToolOptions) agent.Tool {
 			}
 
 			discoveryGlobals := buildDiscoveryGlobals(callable, samples)
+			if opts.Registry != nil {
+				discoveryGlobals = append(discoveryGlobals, buildModelGlobals(opts.Registry, opts.GetEnv, recordUsage)...)
+			}
+
+			var pendingNS []string
+			if opts.PendingNamespaces != nil {
+				pendingNS = opts.PendingNamespaces()
+			}
+
+			execPending := func(pCtx context.Context, targetName string, rawArgs any) (any, error) {
+				if opts.WaitPendingNamespace == nil || len(pendingNS) == 0 {
+					return nil, fmt.Errorf("Tool %q not found", targetName)
+				}
+				normTarget := comparableToolIdent(targetName)
+				matchedNS := ""
+				for _, ns := range pendingNS {
+					normNS := comparableToolIdent(ns)
+					if normNS != "" && strings.HasPrefix(normTarget, normNS) && len(ns) > len(matchedNS) {
+						matchedNS = ns
+					}
+				}
+				if matchedNS == "" {
+					return nil, fmt.Errorf("Tool %q not found", targetName)
+				}
+				waitCtx, cancelWait := context.WithTimeout(pCtx, 60*time.Second)
+				arrived, waitErr := opts.WaitPendingNamespace(waitCtx, matchedNS)
+				cancelWait()
+				if waitErr != nil {
+					if errors.Is(waitErr, context.DeadlineExceeded) && pCtx.Err() == nil {
+						return nil, fmt.Errorf("Namespace %q is still connecting after 60s", matchedNS)
+					}
+					return nil, fmt.Errorf("Namespace %q failed to connect: %w", matchedNS, waitErr)
+				}
+				var matchedTool *agent.Tool
+				for i := range arrived {
+					if comparableToolIdent(arrived[i].Name) == normTarget || comparableToolIdent(ToIdentifier(arrived[i].Name)) == normTarget {
+						matchedTool = &arrived[i]
+						break
+					}
+				}
+				if matchedTool == nil {
+					var avail []string
+					for _, t := range arrived {
+						if t.Namespace != nil && comparableToolIdent(t.Namespace.Name) == comparableToolIdent(matchedNS) {
+							avail = append(avail, ToIdentifier(t.Name))
+						}
+					}
+					if len(avail) > 0 {
+						return nil, fmt.Errorf("Namespace %q has no tool matching %q (available: %s)", matchedNS, targetName, strings.Join(avail, ", "))
+					}
+					return nil, fmt.Errorf("Namespace %q has no tool matching %q", matchedNS, targetName)
+				}
+				if callCtx == nil || callCtx.ExecuteTool == nil {
+					return nil, errors.New("Tool calls need a session")
+				}
+				argsMap, ok := rawArgs.(map[string]any)
+				if !ok {
+					if rawArgs == nil {
+						argsMap = map[string]any{}
+					} else {
+						return nil, fmt.Errorf("Tool %q arguments must be an object", matchedTool.Name)
+					}
+				}
+				argsPreview := ""
+				if b, mErr := json.Marshal(argsMap); mErr == nil {
+					s := string(b)
+					if len(s) > 200 {
+						s = s[:197] + "..."
+					}
+					argsPreview = s
+				}
+				callsMu.Lock()
+				recIdx := len(calls)
+				calls = append(calls, CallRecord{
+					ID:     toolCallID + "/?",
+					Name:   matchedTool.Name,
+					Args:   argsPreview,
+					Status: "running",
+				})
+				callsMu.Unlock()
+				publish()
+
+				callStart := time.Now()
+				outcome, execErr := callCtx.ExecuteTool(pCtx, matchedTool.Name, argsMap)
+				dur := time.Since(callStart).Milliseconds()
+				recordUsage(outcome.Result.Usage)
+				subj := boundedSubject(*matchedTool, argsMap, outcome)
+
+				callsMu.Lock()
+				if outcome.ToolCall.ID != "" {
+					calls[recIdx].ID = outcome.ToolCall.ID
+				}
+				calls[recIdx].DurationMs = dur
+				calls[recIdx].Subject = subj
+				if execErr != nil || outcome.IsError {
+					if pCtx.Err() != nil {
+						calls[recIdx].Status = "cancelled"
+					} else {
+						calls[recIdx].Status = "error"
+					}
+					errTxt := ""
+					if execErr != nil {
+						errTxt = execErr.Error()
+					} else {
+						errTxt = textOfToolResult(outcome.Result)
+					}
+					if len(errTxt) > 500 {
+						errTxt = errTxt[:497] + "..."
+					}
+					calls[recIdx].Error = errTxt
+				} else {
+					calls[recIdx].Status = "ok"
+				}
+				callsMu.Unlock()
+				publish()
+				if execErr != nil {
+					return nil, execErr
+				}
+				return toScriptValue(*matchedTool, outcome)
+			}
 
 			var initialStore map[string]any
 			if opts.ReadStore != nil {
@@ -212,11 +389,13 @@ func NewTool(opts ToolOptions) agent.Tool {
 			}
 
 			sbRes := RunSandbox(ctx, SandboxRunConfig{
-				Code:    parsed.Code,
-				Tools:   sandboxTools,
-				Globals: discoveryGlobals,
-				Store:   initialStore,
-				Timeout: timeout,
+				Code:              parsed.Code,
+				Tools:             sandboxTools,
+				Globals:           discoveryGlobals,
+				Store:             initialStore,
+				PendingNamespaces: pendingNS,
+				ExecutePending:    execPending,
+				Timeout:           timeout,
 			})
 
 			callsMu.Lock()
@@ -267,9 +446,18 @@ func NewTool(opts ToolOptions) agent.Tool {
 				details["fullOutputPath"] = fullPath
 			}
 
+			var totalUsage *ai.Usage
+			callsMu.Lock()
+			if hasExtraUsage {
+				uCopy := extraUsage
+				totalUsage = &uCopy
+			}
+			callsMu.Unlock()
+
 			return agent.ToolResult{
 				Content: finalContent,
 				Details: details,
+				Usage:   totalUsage,
 				IsError: !sbRes.OK,
 			}, nil
 		},
@@ -584,6 +772,156 @@ func buildDiscoveryGlobals(callable []agent.Tool, samples map[string]string) []S
 				if foundNS.Instructions != "" {
 					res["instructions"] = foundNS.Instructions
 				}
+				return res, nil
+			},
+		},
+	}
+}
+
+func comparableToolIdent(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			b.WriteByte(c + ('a' - 'A'))
+		case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'):
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func buildModelGlobals(reg *ai.Registry, getEnv func() map[string]string, onUsage func(*ai.Usage)) []SandboxGlobal {
+	envSnap := func() map[string]string {
+		if getEnv != nil {
+			return getEnv()
+		}
+		return nil
+	}
+	resolveModelArg := func(kind ai.ModelType, raw any) (ai.Model, error) {
+		switch v := raw.(type) {
+		case map[string]any:
+			prov, _ := v["provider"].(string)
+			id, _ := v["id"].(string)
+			if m, ok := reg.ResolveModelOfType(kind, prov, id); ok {
+				return m, nil
+			}
+			return ai.Model{}, fmt.Errorf("%s model %s/%s not found", kind, prov, id)
+		case string:
+			if parts := strings.SplitN(v, "/", 2); len(parts) == 2 {
+				if m, ok := reg.ResolveModelOfType(kind, parts[0], parts[1]); ok {
+					return m, nil
+				}
+			}
+			if m, ok := reg.ResolveModelOfType(kind, "", v); ok {
+				return m, nil
+			}
+			return ai.Model{}, fmt.Errorf("%s model %q not found", kind, v)
+		default:
+			return ai.Model{}, fmt.Errorf("expected a %s model object or \"provider/id\" string", kind)
+		}
+	}
+
+	return []SandboxGlobal{
+		{
+			Name:   "models.getAvailableOfType",
+			Spread: true,
+			Execute: func(_ context.Context, rawArgs any) (any, error) {
+				arr, _ := rawArgs.([]any)
+				if len(arr) == 0 {
+					return nil, errors.New("models.getAvailableOfType(type) expects \"chat\", \"classifier\", or \"image\"")
+				}
+				kindStr, _ := arr[0].(string)
+				return reg.AvailableModelsOfType(ai.ModelType(kindStr), envSnap()), nil
+			},
+		},
+		{
+			Name:   "models.getModelOfType",
+			Spread: true,
+			Execute: func(_ context.Context, rawArgs any) (any, error) {
+				arr, _ := rawArgs.([]any)
+				if len(arr) < 3 {
+					return nil, errors.New("models.getModelOfType(type, provider, id) expects 3 arguments")
+				}
+				kindStr, _ := arr[0].(string)
+				prov, _ := arr[1].(string)
+				id, _ := arr[2].(string)
+				if m, ok := reg.ResolveModelOfType(ai.ModelType(kindStr), prov, id); ok {
+					return m, nil
+				}
+				return nil, nil
+			},
+		},
+		{
+			Name:   "models.classify",
+			Spread: true,
+			Execute: func(ctx context.Context, rawArgs any) (any, error) {
+				arr, _ := rawArgs.([]any)
+				if len(arr) < 2 {
+					return nil, errors.New("models.classify(model, request) expects 2 arguments")
+				}
+				m, err := resolveModelArg(ai.ModelTypeClassifier, arr[0])
+				if err != nil {
+					return nil, err
+				}
+				reqBytes, err := json.Marshal(arr[1])
+				if err != nil {
+					return nil, err
+				}
+				var req ai.ClassifyRequest
+				if err := json.Unmarshal(reqBytes, &req); err != nil {
+					return nil, fmt.Errorf("invalid classify request: %w", err)
+				}
+				res, err := reg.Classify(ctx, m, req, ai.StreamOptions{Env: envSnap()})
+				if err != nil {
+					return nil, err
+				}
+				u := res.Usage
+				onUsage(&u)
+				return res, nil
+			},
+		},
+		{
+			Name:   "models.generateImages",
+			Spread: true,
+			Execute: func(ctx context.Context, rawArgs any) (any, error) {
+				arr, _ := rawArgs.([]any)
+				if len(arr) < 2 {
+					return nil, errors.New("models.generateImages(model, request, options?) expects at least 2 arguments")
+				}
+				m, err := resolveModelArg(ai.ModelTypeImage, arr[0])
+				if err != nil {
+					return nil, err
+				}
+				reqBytes, err := json.Marshal(arr[1])
+				if err != nil {
+					return nil, err
+				}
+				var req ai.ImageRequest
+				if err := json.Unmarshal(reqBytes, &req); err != nil {
+					return nil, fmt.Errorf("invalid generateImages request: %w", err)
+				}
+				if len(arr) >= 3 && arr[2] != nil {
+					if optMap, ok := arr[2].(map[string]any); ok {
+						if ar, _ := optMap["aspectRatio"].(string); ar != "" {
+							req.AspectRatio = ar
+						}
+						if sz, _ := optMap["size"].(string); sz != "" {
+							req.Size = sz
+						}
+						if cnt, ok := optMap["count"].(float64); ok && cnt > 0 {
+							req.Count = int(cnt)
+						}
+					}
+				}
+				res, err := reg.GenerateImages(ctx, m, req, ai.StreamOptions{Env: envSnap()})
+				if err != nil {
+					return nil, err
+				}
+				u := res.Usage
+				onUsage(&u)
 				return res, nil
 			},
 		},
