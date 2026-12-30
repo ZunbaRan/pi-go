@@ -37,14 +37,15 @@ const (
 type EventKind string
 
 const (
-	TextDelta  EventKind = "text_delta"
-	ThinkDelta EventKind = "think_delta"
-	ToolStart  EventKind = "tool_start"
-	ToolEnd    EventKind = "tool_end"
-	TurnDone   EventKind = "turn_done"
-	Error      EventKind = "error"
-	Retrying   EventKind = "retrying"
-	StatusChg  EventKind = "status"
+	TextDelta       EventKind = "text_delta"
+	ThinkDelta      EventKind = "think_delta"
+	ToolStart       EventKind = "tool_start"
+	ToolEnd         EventKind = "tool_end"
+	QueuedTurnStart EventKind = "queued_turn_start"
+	TurnDone        EventKind = "turn_done"
+	Error           EventKind = "error"
+	Retrying        EventKind = "retrying"
+	StatusChg       EventKind = "status"
 )
 
 // Event represents a high-level streaming update for UI/host consumers.
@@ -110,6 +111,7 @@ type Backend struct {
 	unsub        func()
 	status       Status
 	busy         bool
+	turnDepth    int
 	closed       bool
 	eventsClosed bool
 	events       chan Event
@@ -237,10 +239,26 @@ func (b *Backend) handleSessionEvent(sev runtime.SessionEvent) {
 		case agent.EventAgentStart:
 			b.mu.Lock()
 			b.busy = true
+			b.turnDepth = 0
 			if !b.closed {
 				b.setStatusLocked(Busy)
 			}
 			b.mu.Unlock()
+
+		case agent.EventTurnStart:
+			b.mu.Lock()
+			b.turnDepth++
+			b.mu.Unlock()
+
+		case agent.EventMessageStart:
+			if ev.Message != nil && ev.Message.Role == ai.RoleUser {
+				b.mu.Lock()
+				depth := b.turnDepth
+				b.mu.Unlock()
+				if depth >= 1 {
+					b.emit(Event{Kind: QueuedTurnStart, Text: ev.Message.TextContent()})
+				}
+			}
 
 		case agent.EventMessageUpdate:
 			if ev.AssistantMessageEvent != nil && ev.AssistantMessageEvent.Delta != "" {
@@ -309,6 +327,7 @@ func (b *Backend) handleSessionEvent(sev runtime.SessionEvent) {
 	case runtime.EventAgentSettled:
 		b.mu.Lock()
 		b.busy = false
+		b.turnDepth = 0
 		if !b.closed {
 			b.setStatusLocked(Ready)
 		}
