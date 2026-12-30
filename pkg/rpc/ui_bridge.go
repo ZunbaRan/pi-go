@@ -21,6 +21,9 @@ type rpcUIContext struct {
 	srv     *Server
 	mu      sync.Mutex
 	pending map[string]chan uiResponsePayload
+	srvCtx  context.Context
+	stopCh  chan struct{}
+	stopped bool
 }
 
 func newRPCUIContext(srv *Server) *rpcUIContext {
@@ -28,6 +31,25 @@ func newRPCUIContext(srv *Server) *rpcUIContext {
 		srv:     srv,
 		pending: make(map[string]chan uiResponsePayload),
 	}
+}
+
+func (u *rpcUIContext) start(srvCtx context.Context) {
+	u.mu.Lock()
+	u.srvCtx = srvCtx
+	u.stopCh = make(chan struct{})
+	u.stopped = false
+	u.mu.Unlock()
+}
+
+func (u *rpcUIContext) stop() {
+	u.mu.Lock()
+	if !u.stopped {
+		u.stopped = true
+		if u.stopCh != nil {
+			close(u.stopCh)
+		}
+	}
+	u.mu.Unlock()
 }
 
 func newUIReqID() string {
@@ -59,6 +81,15 @@ func (u *rpcUIContext) waitDialog(ctx context.Context, opts *extensions.DialogOp
 	ch := make(chan uiResponsePayload, 1)
 
 	u.mu.Lock()
+	if u.stopped || (u.srvCtx != nil && u.srvCtx.Err() != nil) {
+		u.mu.Unlock()
+		return uiResponsePayload{Cancelled: true}, false
+	}
+	stopCh := u.stopCh
+	var srvDone <-chan struct{}
+	if u.srvCtx != nil {
+		srvDone = u.srvCtx.Done()
+	}
 	u.pending[id] = ch
 	u.mu.Unlock()
 
@@ -91,6 +122,15 @@ func (u *rpcUIContext) waitDialog(ctx context.Context, opts *extensions.DialogOp
 		return resp, !resp.Cancelled
 	case <-waitCtx.Done():
 		return uiResponsePayload{Cancelled: true}, false
+	case <-srvDone:
+		return uiResponsePayload{Cancelled: true}, false
+	case <-stopCh:
+		select {
+		case resp := <-ch:
+			return resp, !resp.Cancelled
+		default:
+			return uiResponsePayload{Cancelled: true}, false
+		}
 	}
 }
 

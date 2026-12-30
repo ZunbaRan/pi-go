@@ -114,11 +114,82 @@ type rpcEnvelope struct {
 	Cancelled          bool               `json:"cancelled"`
 }
 
+type cmdQueue struct {
+	mu     sync.Mutex
+	items  []rpcEnvelope
+	closed bool
+	notify chan struct{}
+}
+
+func newCmdQueue() *cmdQueue {
+	return &cmdQueue{
+		notify: make(chan struct{}, 1),
+	}
+}
+
+func (q *cmdQueue) enqueue(cmd rpcEnvelope) {
+	q.mu.Lock()
+	if !q.closed {
+		q.items = append(q.items, cmd)
+	}
+	q.mu.Unlock()
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (q *cmdQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (q *cmdQueue) dequeue(ctx context.Context) (rpcEnvelope, bool) {
+	for {
+		q.mu.Lock()
+		if ctx.Err() != nil {
+			q.items = nil
+			q.mu.Unlock()
+			return rpcEnvelope{}, false
+		}
+		if len(q.items) > 0 {
+			item := q.items[0]
+			q.items[0] = rpcEnvelope{}
+			q.items = q.items[1:]
+			if len(q.items) == 0 {
+				q.items = nil
+			}
+			q.mu.Unlock()
+			return item, true
+		}
+		closed := q.closed
+		q.mu.Unlock()
+		if closed {
+			return rpcEnvelope{}, false
+		}
+		select {
+		case <-q.notify:
+		case <-ctx.Done():
+			q.mu.Lock()
+			q.items = nil
+			q.mu.Unlock()
+			return rpcEnvelope{}, false
+		}
+	}
+}
+
 // Serve reads LF-delimited JSONL commands from in until EOF or ctx cancellation,
 // streaming events and responses to s.out.
 func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 	srvCtx, cancelSrv := context.WithCancel(ctx)
 	defer cancelSrv()
+
+	s.ui.start(srvCtx)
 
 	if runner := s.rt.ExtensionRunner(); runner != nil {
 		runner.SetUIContext(s.ui, extensions.ModeRPC)
@@ -141,8 +212,28 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 	})
 	defer unsub()
 
+	queue := newCmdQueue()
+	var workerWG sync.WaitGroup
 	var promptWG sync.WaitGroup
-	defer promptWG.Wait()
+
+	workerWG.Add(1)
+	go func() {
+		defer workerWG.Done()
+		for {
+			cmd, ok := queue.dequeue(srvCtx)
+			if !ok {
+				return
+			}
+			s.executeCommand(srvCtx, cmd)
+		}
+	}()
+
+	defer func() {
+		queue.close()
+		s.ui.stop()
+		workerWG.Wait()
+		promptWG.Wait()
+	}()
 
 	br := bufio.NewReaderSize(in, 256*1024)
 	for {
@@ -152,7 +243,7 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 		rawLine, err := br.ReadBytes('\n')
 		line := bytes.TrimSuffix(bytes.TrimSuffix(rawLine, []byte("\n")), []byte("\r"))
 		if len(bytes.TrimSpace(line)) > 0 {
-			s.handleLine(srvCtx, line, &promptWG)
+			s.handleLine(srvCtx, line, queue, &promptWG)
 		}
 		if err != nil {
 			if err == io.EOF {
@@ -163,13 +254,15 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 	}
 }
 
-func (s *Server) handleLine(ctx context.Context, line []byte, promptWG *sync.WaitGroup) {
+func (s *Server) handleLine(ctx context.Context, line []byte, queue *cmdQueue, promptWG *sync.WaitGroup) {
 	var cmd rpcEnvelope
 	if err := json.Unmarshal(line, &cmd); err != nil {
 		s.writeObj(errResp("", "parse", fmt.Sprintf("Failed to parse command: %v", err)))
 		return
 	}
-	if cmd.Type == "extension_ui_response" {
+
+	switch cmd.Type {
+	case "extension_ui_response":
 		s.ui.resolve(uiResponsePayload{
 			ID:        cmd.ID,
 			Value:     cmd.Value,
@@ -177,11 +270,19 @@ func (s *Server) handleLine(ctx context.Context, line []byte, promptWG *sync.Wai
 			Cancelled: cmd.Cancelled,
 		})
 		return
-	}
 
-	id := cmd.ID
-	switch cmd.Type {
+	case "abort_bash":
+		s.rt.AbortBash()
+		s.writeObj(okResp(cmd.ID, "abort_bash", nil))
+		return
+
+	case "abort_retry":
+		s.rt.AbortRetry()
+		s.writeObj(okResp(cmd.ID, "abort_retry", nil))
+		return
+
 	case "prompt":
+		id := cmd.ID
 		var preflightSent sync.Once
 		didPreflight := false
 		var pfMu sync.Mutex
@@ -209,7 +310,15 @@ func (s *Server) handleLine(ctx context.Context, line []byte, promptWG *sync.Wai
 				s.writeObj(errResp(id, "prompt", err.Error()))
 			}
 		}()
+		return
+	}
 
+	queue.enqueue(cmd)
+}
+
+func (s *Server) executeCommand(ctx context.Context, cmd rpcEnvelope) {
+	id := cmd.ID
+	switch cmd.Type {
 	case "steer":
 		disp := s.rt.Steer(cmd.Message, cmd.Images)
 		s.writeObj(okResp(id, "steer", map[string]any{"disposition": disp}))
@@ -309,10 +418,6 @@ func (s *Server) handleLine(ctx context.Context, line []byte, promptWG *sync.Wai
 		s.rt.SetAutoRetryEnabled(cmd.Enabled)
 		s.writeObj(okResp(id, "set_auto_retry", nil))
 
-	case "abort_retry":
-		s.rt.AbortRetry()
-		s.writeObj(okResp(id, "abort_retry", nil))
-
 	case "bash":
 		res, err := s.rt.ExecuteBash(ctx, cmd.Command, cmd.ExcludeFromContext)
 		if err != nil {
@@ -320,10 +425,6 @@ func (s *Server) handleLine(ctx context.Context, line []byte, promptWG *sync.Wai
 			return
 		}
 		s.writeObj(okResp(id, "bash", res))
-
-	case "abort_bash":
-		s.rt.AbortBash()
-		s.writeObj(okResp(id, "abort_bash", nil))
 
 	case "get_session_stats":
 		s.writeObj(okResp(id, "get_session_stats", s.rt.GetSessionStats()))
