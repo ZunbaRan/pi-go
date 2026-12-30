@@ -93,7 +93,7 @@ func (d *CodexResponsesDriver) Stream(ctx context.Context, model ai.Model, trans
 
 		apiKey := strings.TrimSpace(opts.APIKey)
 		if apiKey == "" {
-			failStream(fmt.Errorf("No API key for provider: %s", model.Provider))
+			failStream(missingAPIKeyError(model.Provider))
 			return
 		}
 		accountID := ""

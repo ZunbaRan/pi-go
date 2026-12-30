@@ -191,3 +191,69 @@ func TestBackendCloseTerminatesEventsRangeCleanly(t *testing.T) {
 	}
 }
 
+func TestSDKBackendInheritsAuthenticatedDefaultModel(t *testing.T) {
+	t.Setenv("DEEPSEEK_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+
+	var seenModel ai.Model
+	fakeStream := func(_ context.Context, model ai.Model, _ ai.TranscriptContext, _ ai.StreamOptions) *ai.EventStream {
+		seenModel = model
+		s := ai.NewEventStream(8)
+		go func() {
+			msg := ai.Message{
+				Role:            ai.RoleAssistant,
+				Content:         []ai.ContentBlock{ai.TextBlock("hello from " + model.Provider)},
+				ContentIsBlocks: true,
+				API:             model.API,
+				Provider:        model.Provider,
+				Model:           model.ID,
+				StopReason:      ai.StopComplete,
+				Timestamp:       ai.NowMillis(),
+			}
+			s.Push(ai.AssistantMessageEvent{Type: ai.AssistantEventDone, Reason: ai.StopComplete, Message: &msg})
+			s.End(&msg)
+		}()
+		return s
+	}
+
+	dir := t.TempDir()
+	b := sdk.New(sdk.Config{
+		Cwd:            dir,
+		AgentDir:       dir,
+		NoSession:      true,
+		NoContextFiles: true,
+		NoExtensions:   true,
+		NoSkills:       true,
+		Env:            map[string]string{"OPENAI_API_KEY": "sk-test-openai-sdk"},
+		StreamFn:       fakeStream,
+	})
+	if err := b.Start(context.Background()); err != nil {
+		t.Fatalf("Backend.Start failed: %v", err)
+	}
+	defer b.Close()
+
+	state := b.Runtime().GetState()
+	if state.Model.Provider != "openai" {
+		t.Fatalf("expected SDK Backend to inherit authenticated openai provider, got %q (model=%q)", state.Model.Provider, state.Model.ID)
+	}
+
+	if err := b.Prompt("hello"); err != nil {
+		t.Fatalf("Prompt failed: %v", err)
+	}
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-b.Events():
+			if ev.Kind == sdk.TurnDone {
+				goto done
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for TurnDone")
+		}
+	}
+done:
+	if seenModel.Provider != "openai" {
+		t.Fatalf("expected StreamFn to be called with openai model, got %q", seenModel.Provider)
+	}
+}
+
