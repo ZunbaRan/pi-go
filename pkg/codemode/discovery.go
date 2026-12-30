@@ -13,11 +13,12 @@ import (
 	"pi-go/pkg/toolsearch"
 )
 
-// CodemodeDescription is Pi 1.9.0's static, prefix-cache-stable CODEMODE_DESCRIPTION.
+// CodemodeDescription is Pi's static, prefix-cache-stable CODEMODE_DESCRIPTION. Since Pi 1.11.0 it
+// says that scripts have no Node or browser APIs, so models stop calling them in scripts.
 // Dynamic tool and namespace listings live in the `codemode` system prompt section via CreateCodemodeSection.
-const CodemodeDescription = "Run JavaScript in a sandbox: the input is the raw body of an async function (not JSON, no code fence). Tools are `await tools.<name>(args)`: the tools you are offered, and the tools and namespaces in the `codemode` section. Calls resolve to JSON values, or text for tools without an output type, and reject on failure, unless a tool with an output type resolves with a value reporting it (check its fields). Only what you `return` or `text()` comes back, so filter, join and count inside the script.\n" +
+const CodemodeDescription = "Run JavaScript in a sandbox: the input is the raw body of an async function (not JSON, no code fence). Tools are `await tools.<name>(args)`: the tools you are offered, and the tools and namespaces in the `codemode` section. Calls resolve to JSON values, or text for tools without an output type, and reject on failure, unless a tool with an output type resolves with a value reporting it (check its fields). Only what you `return` or `text()` comes back, so filter, join and count inside the script. Scripts have no Node or browser APIs (no `process`, `require`, `fs`, `fetch` or timers): reach files, commands and the network through tools.\n" +
 	"Before first use, `return await api(...)` shows APIs: a namespace (signatures, or its tool names when it is large), tools by name (with their whole documentation), or `{ query: \"what you want to do\", namespace? }` to search. Ask for everything you need in one call; \"…\" marks text cut short.\n" +
-	"Also: `console.log()`, `image(dataUrlOrImageBlock)`, `exit()`, `store(key, value)`/`load(key)` across calls, an optional first line `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`."
+	"Also: `console.log()`, `image(dataUrlOrImageBlock)`, `exit()`, `store(key, value)`/`load(key)` across calls, an optional first line `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}` (scripts stop after 120000 ms by default)."
 
 const (
 	charsPerToken        = 4

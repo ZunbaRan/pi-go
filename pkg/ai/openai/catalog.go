@@ -6,6 +6,7 @@ import (
 	"sort"
 
 	"pi-go/pkg/ai"
+	"pi-go/pkg/ai/modelcaps"
 )
 
 const (
@@ -175,8 +176,69 @@ func OpenAICodexProvider() ai.Provider {
 		Name:    "OpenAI Codex",
 		BaseURL: OpenAICodexDefaultBaseURL,
 		API:     CodexResponsesDriverName,
-		Models:  OpenAICodexBuiltinModels(),
+		Models:  OpenAICodexModels(),
 	}
+}
+
+// OpenAICodexModels returns the built-in Codex models, updated from the catalog the Codex CLI
+// keeps on this machine when there is one.
+func OpenAICodexModels() []ai.Model {
+	live, err := modelcaps.LoadCodexCatalog()
+	if err != nil {
+		return OpenAICodexBuiltinModels()
+	}
+	return mergeCodexCatalog(OpenAICodexBuiltinModels(), live)
+}
+
+func mergeCodexCatalog(models []ai.Model, live []modelcaps.CodexModel) []ai.Model {
+	index := make(map[string]int, len(models))
+	for i, m := range models {
+		index[m.ID] = i
+	}
+	for _, lm := range live {
+		i, known := index[lm.Slug]
+		if !known {
+			if lm.Hidden {
+				continue
+			}
+			m := ai.Model{
+				ID:       lm.Slug,
+				API:      CodexResponsesDriverName,
+				Provider: OpenAICodexProviderID,
+				BaseURL:  OpenAICodexDefaultBaseURL,
+			}
+			ai.FillModelDefaults(&m)
+			m.Reasoning = true
+			if len(m.Input) == 0 {
+				m.Input = []string{"text", "image"}
+			}
+			i = len(models)
+			index[lm.Slug] = i
+			models = append(models, m)
+		}
+		m := &models[i]
+		if m.Name == "" {
+			m.Name = firstNonEmpty(lm.Name, lm.Slug)
+		}
+		if lm.ContextWindow > 0 {
+			m.ContextWindow = lm.ContextWindow
+		} else if m.ContextWindow <= 0 {
+			m.ContextWindow = 272_000
+		}
+		if m.MaxTokens <= 0 {
+			m.MaxTokens = 128_000
+		}
+		if lm.Vision != nil {
+			m.Input = []string{"text"}
+			if *lm.Vision {
+				m.Input = append(m.Input, "image")
+			}
+		}
+		if levels := ai.ThinkingLevelMapFromEfforts(lm.ReasoningLevels); levels != nil {
+			m.Reasoning, m.ThinkingLevelMap = true, levels
+		}
+	}
+	return models
 }
 
 // RegisterAll registers the "openai-completions", "openai-responses", and "openai-codex-responses"

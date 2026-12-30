@@ -93,10 +93,68 @@ func NewResourceLoader(ctx context.Context, opts ResourceLoaderOptions) *Resourc
 	return rl
 }
 
+// dedupeExtensionsByFile drops extension definitions whose Path names the same file on disk as an
+// earlier one, also when one of them reaches it through a symlink, so a symlinked extension file is
+// loaded once (Pi 1.10.0). Definitions whose Path is not a file (inline and built-in extensions)
+// are always kept.
+func dedupeExtensionsByFile(defs []extensions.InlineExtension) []extensions.InlineExtension {
+	seen := make(map[string]bool)
+	out := make([]extensions.InlineExtension, 0, len(defs))
+	for _, def := range defs {
+		if def.Path != "" && filepath.IsAbs(def.Path) {
+			if _, err := os.Lstat(def.Path); err == nil {
+				key := canonicalPathKey(def.Path)
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+			}
+		}
+		out = append(out, def)
+	}
+	return out
+}
+
+// dedupeResourcePaths drops paths that name the same entry on disk as an earlier one (resolved
+// against cwd, with symlinks followed), keeping the first spelling of each.
+func dedupeResourcePaths(paths []string, cwd string) []string {
+	if len(paths) < 2 {
+		return paths
+	}
+	seen := make(map[string]bool, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		full := p
+		if strings.HasPrefix(p, "~") {
+			full = expandHomeForKey(p)
+		}
+		if !filepath.IsAbs(full) {
+			full = filepath.Join(cwd, full)
+		}
+		key := canonicalPathKey(full)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+// expandHomeForKey expands a leading "~" in p for path identity checks.
+func expandHomeForKey(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, strings.TrimLeft(p[1:], `/\`))
+		}
+	}
+	return p
+}
+
 func (rl *ResourceLoader) loadInternal(ctx context.Context, reason string) {
 	var allDefs []extensions.InlineExtension
 	if !rl.noExtensions {
-		allDefs = append(allDefs, rl.userExtensions...)
+		allDefs = append(allDefs, dedupeExtensionsByFile(rl.userExtensions)...)
 	}
 	if rl.builtinFactory != nil {
 		for _, b := range rl.builtinFactory(ctx) {
@@ -118,7 +176,7 @@ func (rl *ResourceLoader) loadInternal(ctx context.Context, reason string) {
 
 	// Load Skills
 	var loadedSkills []skills.Skill
-	skillPaths := append(slices.Clone(rl.skillPaths), discovered.SkillPaths...)
+	skillPaths := dedupeResourcePaths(append(slices.Clone(rl.skillPaths), discovered.SkillPaths...), rl.cwd)
 	if !rl.noSkills || len(skillPaths) > 0 {
 		sRes := skills.Load(skills.LoadOptions{
 			Cwd:               rl.cwd,
@@ -133,7 +191,7 @@ func (rl *ResourceLoader) loadInternal(ctx context.Context, reason string) {
 
 	// Load Prompt Templates
 	var loadedPrompts []prompts.Template
-	promptPaths := append(slices.Clone(rl.promptPaths), discovered.PromptPaths...)
+	promptPaths := dedupeResourcePaths(append(slices.Clone(rl.promptPaths), discovered.PromptPaths...), rl.cwd)
 	if !rl.noPromptTemplates || len(promptPaths) > 0 {
 		pRes := prompts.Load(prompts.LoadOptions{
 			Cwd:             rl.cwd,
@@ -205,7 +263,7 @@ func (rl *ResourceLoader) Reload(_ context.Context) {
 
 	var allDiags []skills.Diagnostic
 	var loadedSkills []skills.Skill
-	skillPaths := append(slices.Clone(rl.skillPaths), discovered.SkillPaths...)
+	skillPaths := dedupeResourcePaths(append(slices.Clone(rl.skillPaths), discovered.SkillPaths...), rl.cwd)
 	if !rl.noSkills || len(skillPaths) > 0 {
 		sRes := skills.Load(skills.LoadOptions{
 			Cwd:               rl.cwd,
@@ -219,7 +277,7 @@ func (rl *ResourceLoader) Reload(_ context.Context) {
 	}
 
 	var loadedPrompts []prompts.Template
-	promptPaths := append(slices.Clone(rl.promptPaths), discovered.PromptPaths...)
+	promptPaths := dedupeResourcePaths(append(slices.Clone(rl.promptPaths), discovered.PromptPaths...), rl.cwd)
 	if !rl.noPromptTemplates || len(promptPaths) > 0 {
 		pRes := prompts.Load(prompts.LoadOptions{
 			Cwd:             rl.cwd,

@@ -1,17 +1,19 @@
 package ai
 
 import (
+	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"regexp"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // APIDriver implements a wire protocol (e.g. "openai-completions", "openai-responses",
@@ -37,9 +39,14 @@ type Provider struct {
 	StaticKey  string            // Optional literal/resolved key from models.json
 	AuthHeader *bool             // When false, omits Authorization: Bearer and treats auth as configured
 	Headers    map[string]string // Optional provider-level headers
-	Models     []Model
-	ResolveKey func(env map[string]string) string
-	HasAuth    func(env map[string]string) bool // Optional non-key auth probe (e.g. official agy acp CLI sign-in)
+	// SessionHeader optionally names a header that carries the session ID, for providers that
+	// route by conversation. A random ID is sent when the caller has none.
+	SessionHeader    string
+	Models           []Model
+	ClassifierModels []Model
+	ImageModels      []Model
+	ResolveKey       func(env map[string]string) string
+	HasAuth       func(env map[string]string) bool // Optional non-key auth probe (e.g. official agy acp CLI sign-in)
 }
 
 // APIKey resolves the API key for this provider from opts, env map, or os.Getenv.
@@ -73,7 +80,7 @@ func lookupEnv(key string, env map[string]string) string {
 }
 
 // ResolveConfigValue resolves Pi config values:
-// - "!command" executes a shell command and trims stdout
+// - "!command" executes a shell command and trims stdout (5s limit, briefly cached)
 // - "${VAR}" expands environment variables inline
 // - "UPPER_SNAKE_NAME" checks env first, else returns literal value.
 func ResolveConfigValue(raw string, env map[string]string) string {
@@ -81,31 +88,7 @@ func ResolveConfigValue(raw string, env map[string]string) string {
 		return ""
 	}
 	if strings.HasPrefix(raw, "!") && len(raw) > 1 {
-		command := raw[1:]
-		var cmd *exec.Cmd
-		extraEnv := make([]string, 0, len(env)+1)
-		for k, v := range env {
-			extraEnv = append(extraEnv, k+"="+v)
-		}
-		if runtime.GOOS == "windows" {
-			if bashPath, err := exec.LookPath("bash.exe"); err == nil && !strings.Contains(strings.ToLower(bashPath), `\windowsapps\`) {
-				const runner = `: "${PI_BASH_COMMAND?pi: the command was not passed in PI_BASH_COMMAND}"; eval -- "unset PI_BASH_COMMAND; $PI_BASH_COMMAND"`
-				cmd = exec.Command(bashPath, "-c", runner)
-				extraEnv = append(extraEnv, "PI_BASH_COMMAND="+command)
-			} else {
-				cmd = exec.Command("cmd.exe", "/d", "/s", "/c", command)
-			}
-		} else {
-			cmd = exec.Command("sh", "-c", command)
-		}
-		if len(extraEnv) > 0 {
-			cmd.Env = append(os.Environ(), extraEnv...)
-		}
-		out, err := cmd.Output()
-		if err == nil {
-			return strings.TrimSpace(string(out))
-		}
-		return ""
+		return resolveCommandValue(raw[1:], env)
 	}
 	if strings.Contains(raw, "${") {
 		return ExpandEnvPlaceholders(raw, env)
@@ -156,21 +139,28 @@ func isEnvVarName(s string) bool {
 
 // Registry manages registered APIDrivers, Providers, AuthStorage, and VirtualModels.
 type Registry struct {
-	mu            sync.RWMutex
-	drivers       map[string]APIDriver
-	providers     map[string]*Provider
-	order         []string
-	authStorage   *AuthStorage
-	virtualModels map[string][]VirtualModelDefinition
+	mu                sync.RWMutex
+	drivers           map[string]APIDriver
+	classifierDrivers map[string]ClassifierDriver
+	imageDrivers      map[string]ImageDriver
+	providers         map[string]*Provider
+	order             []string
+	authStorage       *AuthStorage
+	virtualModels     map[string][]VirtualModelDefinition
+	oauthOrigins      map[string][]string // extra origins allowed by AllowOAuthOrigin
 }
 
-// NewRegistry creates an empty Registry.
+// NewRegistry creates an empty Registry with built-in decision (classifier) and image protocol drivers pre-registered.
 func NewRegistry() *Registry {
-	return &Registry{
-		drivers:       make(map[string]APIDriver),
-		providers:     make(map[string]*Provider),
-		virtualModels: make(map[string][]VirtualModelDefinition),
+	r := &Registry{
+		drivers:           make(map[string]APIDriver),
+		classifierDrivers: make(map[string]ClassifierDriver),
+		imageDrivers:      make(map[string]ImageDriver),
+		providers:         make(map[string]*Provider),
+		virtualModels:     make(map[string][]VirtualModelDefinition),
 	}
+	registerBuiltinDecisionAndImageDrivers(r)
+	return r
 }
 
 // Clone creates an independent copy of r so per-session models.json overrides
@@ -183,11 +173,19 @@ func (r *Registry) Clone() *Registry {
 	for k, d := range r.drivers {
 		cp.drivers[k] = d
 	}
+	for k, d := range r.classifierDrivers {
+		cp.classifierDrivers[k] = d
+	}
+	for k, d := range r.imageDrivers {
+		cp.imageDrivers[k] = d
+	}
 	for _, id := range r.order {
 		if p, ok := r.providers[id]; ok {
 			pCopy := *p
 			pCopy.EnvKeys = append([]string(nil), p.EnvKeys...)
 			pCopy.Models = append([]Model(nil), p.Models...)
+			pCopy.ClassifierModels = append([]Model(nil), p.ClassifierModels...)
+			pCopy.ImageModels = append([]Model(nil), p.ImageModels...)
 			if p.AuthHeader != nil {
 				pCopy.AuthHeader = BoolPtr(*p.AuthHeader)
 			}
@@ -203,6 +201,12 @@ func (r *Registry) Clone() *Registry {
 	}
 	for prov, defs := range r.virtualModels {
 		cp.virtualModels[prov] = append([]VirtualModelDefinition(nil), defs...)
+	}
+	if len(r.oauthOrigins) > 0 {
+		cp.oauthOrigins = make(map[string][]string, len(r.oauthOrigins))
+		for id, origins := range r.oauthOrigins {
+			cp.oauthOrigins[id] = slices.Clone(origins)
+		}
 	}
 	return cp
 }
@@ -246,17 +250,23 @@ func (r *Registry) CloseSession(sessionID string) {
 	}
 }
 
-// Close shuts down any io.Closer APIDrivers owned by r.
+// Close flushes any in-flight OAuth credential writes and shuts down any io.Closer APIDrivers owned by r.
 func (r *Registry) Close() error {
 	if r == nil {
 		return nil
 	}
 	r.mu.RLock()
+	authStore := r.authStorage
 	drivers := make([]APIDriver, 0, len(r.drivers))
 	for _, d := range r.drivers {
 		drivers = append(drivers, d)
 	}
 	r.mu.RUnlock()
+	if authStore != nil {
+		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = authStore.Flush(flushCtx)
+		cancel()
+	}
 	var firstErr error
 	for _, d := range drivers {
 		if c, ok := d.(interface{ Close() error }); ok {
@@ -272,13 +282,13 @@ func (r *Registry) Close() error {
 func (r *Registry) RegisterProvider(p Provider) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	normModels := make([]Model, len(p.Models))
-	for i, m := range p.Models {
+	normOne := func(m Model, kind ModelType, fallbackAPI string) Model {
+		m.Type = kind
 		if m.Provider == "" {
 			m.Provider = p.ID
 		}
 		if m.API == "" {
-			m.API = p.API
+			m.API = fallbackAPI
 		}
 		if m.BaseURL == "" {
 			m.BaseURL = p.BaseURL
@@ -292,9 +302,30 @@ func (r *Registry) RegisterProvider(p Provider) {
 		if p.AuthHeader != nil && (m.Compat == nil || m.Compat.AuthHeader == nil) {
 			m.Compat = MergeCompat(&Compat{AuthHeader: BoolPtr(*p.AuthHeader)}, m.Compat)
 		}
-		normModels[i] = m
+		return m
 	}
-	p.Models = normModels
+	var chatModels []Model
+	classifierModels := make([]Model, 0, len(p.ClassifierModels))
+	imageModels := make([]Model, 0, len(p.ImageModels))
+	for _, m := range p.Models {
+		switch m.EffectiveType() {
+		case ModelTypeClassifier:
+			classifierModels = append(classifierModels, normOne(m, ModelTypeClassifier, ""))
+		case ModelTypeImage:
+			imageModels = append(imageModels, normOne(m, ModelTypeImage, ""))
+		default:
+			chatModels = append(chatModels, normOne(m, ModelTypeChat, p.API))
+		}
+	}
+	for _, m := range p.ClassifierModels {
+		classifierModels = append(classifierModels, normOne(m, ModelTypeClassifier, ""))
+	}
+	for _, m := range p.ImageModels {
+		imageModels = append(imageModels, normOne(m, ModelTypeImage, ""))
+	}
+	p.Models = chatModels
+	p.ClassifierModels = classifierModels
+	p.ImageModels = imageModels
 	if _, exists := r.providers[p.ID]; !exists {
 		r.order = append(r.order, p.ID)
 	}
@@ -521,6 +552,25 @@ func (r *Registry) ResolveAPIKey(providerID, explicit string, env map[string]str
 	return r.resolveKeyLocked(providerID, explicit, env)
 }
 
+// errorStream returns a finished stream carrying a single error event.
+func errorStream(model Model, message string) *EventStream {
+	s := NewEventStream(4)
+	errMsg := Message{
+		Role:            RoleAssistant,
+		Content:         []ContentBlock{},
+		ContentIsBlocks: true,
+		API:             model.API,
+		Provider:        model.Provider,
+		Model:           model.ID,
+		StopReason:      StopError,
+		ErrorMessage:    message,
+		Timestamp:       NowMillis(),
+	}
+	s.Push(AssistantMessageEvent{Type: AssistantEventError, Reason: StopError, Error: &errMsg})
+	s.End(&errMsg)
+	return s
+}
+
 // Stream dispatches a model stream request through the registered APIDriver (routing virtual models if needed).
 func (r *Registry) Stream(ctx context.Context, model Model, transcript TranscriptContext, opts StreamOptions) *EventStream {
 	origProvider := model.Provider
@@ -528,21 +578,7 @@ func (r *Registry) Stream(ctx context.Context, model Model, transcript Transcrip
 	if wasVirtual {
 		vm, hasVM := r.VirtualModel(model.Provider, model.ID)
 		if !hasVM || vm.Route == nil {
-			s := NewEventStream(4)
-			errMsg := Message{
-				Role:            RoleAssistant,
-				Content:         []ContentBlock{},
-				ContentIsBlocks: true,
-				API:             model.API,
-				Provider:        model.Provider,
-				Model:           model.ID,
-				StopReason:      StopError,
-				ErrorMessage:    fmt.Sprintf("Virtual model %s/%s has no registered router", model.Provider, model.ID),
-				Timestamp:       NowMillis(),
-			}
-			s.Push(AssistantMessageEvent{Type: AssistantEventError, Reason: StopError, Error: &errMsg})
-			s.End(&errMsg)
-			return s
+			return errorStream(model, fmt.Sprintf("Virtual model %s/%s has no registered router", model.Provider, model.ID))
 		}
 		routed, err := vm.Route(ctx, ModelRouteRequest{
 			Model:         model,
@@ -551,21 +587,7 @@ func (r *Registry) Stream(ctx context.Context, model Model, transcript Transcrip
 			Messages:      transcript.Messages,
 		})
 		if err != nil {
-			s := NewEventStream(4)
-			errMsg := Message{
-				Role:            RoleAssistant,
-				Content:         []ContentBlock{},
-				ContentIsBlocks: true,
-				API:             model.API,
-				Provider:        model.Provider,
-				Model:           model.ID,
-				StopReason:      StopError,
-				ErrorMessage:    err.Error(),
-				Timestamp:       NowMillis(),
-			}
-			s.Push(AssistantMessageEvent{Type: AssistantEventError, Reason: StopError, Error: &errMsg})
-			s.End(&errMsg)
-			return s
+			return errorStream(model, err.Error())
 		}
 		model = routed.Model
 		if routed.ThinkingLevel != "" {
@@ -586,56 +608,60 @@ func (r *Registry) Stream(ctx context.Context, model Model, transcript Transcrip
 		provCopy = &cp
 	}
 	authStore := r.authStorage
+	allowedOrigins := r.oauthOrigins
 	r.mu.RUnlock()
 
 	if !ok {
-		s := NewEventStream(4)
-		errMsg := Message{
-			Role:            RoleAssistant,
-			Content:         []ContentBlock{},
-			ContentIsBlocks: true,
-			API:             model.API,
-			Provider:        model.Provider,
-			Model:           model.ID,
-			StopReason:      StopError,
-			ErrorMessage:    fmt.Sprintf("No API driver registered for %q", model.API),
-			Timestamp:       NowMillis(),
-		}
-		s.Push(AssistantMessageEvent{Type: AssistantEventError, Reason: StopError, Error: &errMsg})
-		s.End(&errMsg)
-		return s
+		return errorStream(model, fmt.Sprintf("No API driver registered for %q", model.API))
+	}
+	if model.BaseURL == "" && provCopy != nil {
+		model.BaseURL = provCopy.BaseURL
 	}
 
+	// Callers often resolve the key first and pass it in. A stored OAuth token arriving that
+	// way gets the same origin check and refresh handling as one resolved here.
+	if owner, owned := authStore.ownsOAuthToken(opts.APIKey); owned {
+		if owner != model.Provider {
+			if !oauthOriginAllowed(owner, model.BaseURL, allowedOrigins[owner]) {
+				return errorStream(model, oauthOriginError(owner, model.BaseURL).Error())
+			}
+		} else {
+			opts.APIKey = ""
+		}
+	}
+
+	usingOAuth := false
 	if opts.APIKey == "" {
 		resolvedKey := ""
 		if authStore != nil {
-			key, hasStored, refreshErr := authStore.ResolveOrRefreshKey(ctx, model.Provider, opts.Env)
-			if refreshErr != nil {
-				// If an ambient env or StaticKey fallback exists, allow it; otherwise surface the refresh failure cleanly.
-				fallbackKey := ""
+			stored, hasOAuth := authStore.Read(model.Provider, opts.Env)
+			hasOAuth = hasOAuth && stored.Type == CredentialOAuth
+			if hasOAuth && !oauthOriginAllowed(model.Provider, model.BaseURL, allowedOrigins[model.Provider]) {
+				// The endpoint was overridden: only a key configured for it may be used.
 				if provCopy != nil {
-					fallbackKey = provCopy.APIKey("", opts.Env)
+					resolvedKey = provCopy.APIKey("", opts.Env)
 				}
-				if fallbackKey == "" {
-					s := NewEventStream(4)
-					errMsg := Message{
-						Role:            RoleAssistant,
-						Content:         []ContentBlock{},
-						ContentIsBlocks: true,
-						API:             model.API,
-						Provider:        model.Provider,
-						Model:           model.ID,
-						StopReason:      StopError,
-						ErrorMessage:    fmt.Sprintf("OAuth token refresh failed for %s: %v", model.Provider, refreshErr),
-						Timestamp:       NowMillis(),
+				if resolvedKey == "" {
+					return errorStream(model, oauthOriginError(model.Provider, model.BaseURL).Error())
+				}
+			} else {
+				key, hasStored, refreshErr := authStore.ResolveOrRefreshKey(ctx, model.Provider, opts.Env)
+				if refreshErr != nil {
+					// If an ambient env or StaticKey fallback exists, allow it; otherwise surface the refresh failure cleanly.
+					if provCopy != nil {
+						resolvedKey = provCopy.APIKey("", opts.Env)
 					}
-					s.Push(AssistantMessageEvent{Type: AssistantEventError, Reason: StopError, Error: &errMsg})
-					s.End(&errMsg)
-					return s
+					if resolvedKey == "" {
+						return errorStream(model, fmt.Sprintf("OAuth token refresh failed for %s: %v", model.Provider, refreshErr))
+					}
+				} else if hasStored {
+					resolvedKey = key
+					owner, owned := authStore.ownsOAuthToken(key)
+					usingOAuth = owned && owner == model.Provider
+					if usingOAuth && !oauthOriginAllowed(owner, model.BaseURL, allowedOrigins[owner]) {
+						return errorStream(model, oauthOriginError(owner, model.BaseURL).Error())
+					}
 				}
-				resolvedKey = fallbackKey
-			} else if hasStored {
-				resolvedKey = key
 			}
 		}
 		if resolvedKey == "" && provCopy != nil {
@@ -657,8 +683,73 @@ func (r *Registry) Stream(ctx context.Context, model Model, transcript Transcrip
 			}
 			opts.Headers = merged
 		}
+		if h := provCopy.SessionHeader; h != "" {
+			id := strings.TrimSpace(opts.SessionID)
+			if id == "" {
+				id = rand.Text()
+			}
+			merged := map[string]string{h: id}
+			for k, v := range opts.Headers {
+				merged[k] = v
+			}
+			opts.Headers = merged
+		}
+	}
+	if usingOAuth {
+		return streamWithOAuthRetry(ctx, driver, authStore, model, transcript, opts)
 	}
 	return driver.Stream(ctx, model, transcript, opts)
+}
+
+// streamWithOAuthRetry runs one request with a stored OAuth token. If the server answers 401
+// before any content, it refreshes the token and retries exactly once.
+func streamWithOAuthRetry(ctx context.Context, driver APIDriver, store *AuthStorage, model Model, transcript TranscriptContext, opts StreamOptions) *EventStream {
+	out := NewEventStream(0)
+	go func() {
+		first := driver.Stream(ctx, model, transcript, opts)
+		var held []AssistantMessageEvent
+		committed := false
+		for ev := range first.Events() {
+			if !committed && (ev.Type == AssistantEventStart || ev.Type == AssistantEventError) {
+				held = append(held, ev)
+				continue
+			}
+			committed = true
+			for _, h := range held {
+				out.Push(h)
+			}
+			held = nil
+			out.Push(ev)
+		}
+		result := first.Result()
+		if !committed && result.StopReason == StopError && isUnauthorizedError(result.ErrorMessage) && ctx.Err() == nil {
+			key, _, err := store.refreshRejected(ctx, model.Provider, opts.APIKey)
+			if err == nil && key != "" && key != opts.APIKey {
+				retry := opts
+				retry.APIKey = key
+				second := driver.Stream(ctx, model, transcript, retry)
+				for ev := range second.Events() {
+					out.Push(ev)
+				}
+				final := second.Result()
+				out.End(&final)
+				return
+			}
+			if err != nil {
+				result.ErrorMessage += fmt.Sprintf(" (token refresh also failed: %v)", err)
+				for i := range held {
+					if held[i].Type == AssistantEventError {
+						held[i].Error = &result
+					}
+				}
+			}
+		}
+		for _, h := range held {
+			out.Push(h)
+		}
+		out.End(&result)
+	}()
+	return out
 }
 
 // MergeCompat merges base and override Compat structs field-by-field (override wins on non-nil/non-empty).
@@ -887,29 +978,33 @@ type modelOverrideJSON struct {
 	Compat           *Compat           `json:"compat"`
 }
 
-// modelsJSONFile matches Pi's <agentDir>/models.json schema (including provider-level compat, authHeader, reasoningEfforts & modelOverrides).
+// modelsJSONFile matches Pi's <agentDir>/models.json schema (including provider-level compat, authHeader,
+// reasoningEfforts, modelOverrides, classifierModelOverrides, imageModelOverrides, and model "type").
 type modelsJSONFile struct {
 	Providers map[string]struct {
-		Name           string                       `json:"name"`
-		BaseURL        string                       `json:"baseUrl"`
-		API            string                       `json:"api"`
-		APIKey         string                       `json:"apiKey"`
-		AuthHeader     *bool                        `json:"authHeader"`
-		Headers        map[string]string            `json:"headers"`
-		Compat         *Compat                      `json:"compat"`
-		ModelOverrides map[string]modelOverrideJSON `json:"modelOverrides"`
-		Models         []struct {
+		Name                     string                       `json:"name"`
+		BaseURL                  string                       `json:"baseUrl"`
+		API                      string                       `json:"api"`
+		APIKey                   string                       `json:"apiKey"`
+		AuthHeader               *bool                        `json:"authHeader"`
+		Headers                  map[string]string            `json:"headers"`
+		Compat                   *Compat                      `json:"compat"`
+		ModelOverrides           map[string]modelOverrideJSON `json:"modelOverrides"`
+		ClassifierModelOverrides map[string]modelOverrideJSON `json:"classifierModelOverrides"`
+		ImageModelOverrides      map[string]modelOverrideJSON `json:"imageModelOverrides"`
+		Models                   []struct {
+			Type             string            `json:"type"`
 			ID               string            `json:"id"`
 			Name             string            `json:"name"`
 			Label            string            `json:"label"`
 			Rank             *int              `json:"rank"`
 			API              string            `json:"api"`
 			BaseURL          string            `json:"baseUrl"`
-			Reasoning        bool              `json:"reasoning"`
+			Reasoning        *bool             `json:"reasoning"`
 			ThinkingLevelMap map[string]any    `json:"thinkingLevelMap"`
 			ReasoningEfforts json.RawMessage   `json:"reasoningEfforts"`
 			Input            []string          `json:"input"`
-			Cost             ModelCost         `json:"cost"`
+			Cost             *ModelCost        `json:"cost"`
 			ContextWindow    int               `json:"contextWindow"`
 			MaxTokens        int               `json:"maxTokens"`
 			Headers          map[string]string `json:"headers"`
@@ -1065,6 +1160,7 @@ func (r *Registry) LoadModelsJSON(path string) error {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	var problems []error
 	for _, id := range ids {
 		cfg := parsed.Providers[id]
 		existing, hasExisting := r.Provider(id)
@@ -1079,8 +1175,11 @@ func (r *Registry) LoadModelsJSON(path string) error {
 		if baseURL == "" && hasExisting {
 			baseURL = existing.BaseURL
 		}
-		var models []Model
-		existingByID := make(map[string]Model)
+		type typedModelKey struct {
+			kind ModelType
+			id   string
+		}
+		existingByKey := make(map[typedModelKey]Model)
 		if hasExisting {
 			for _, em := range existing.Models {
 				if baseURL != "" {
@@ -1090,50 +1189,116 @@ func (r *Registry) LoadModelsJSON(path string) error {
 				if ov, hasOv := cfg.ModelOverrides[em.ID]; hasOv {
 					em = applyModelOverride(em, ov)
 				}
-				existingByID[em.ID] = em
+				em.Type = ModelTypeChat
+				existingByKey[typedModelKey{ModelTypeChat, em.ID}] = em
+			}
+			for _, em := range existing.ClassifierModels {
+				if baseURL != "" {
+					em.BaseURL = baseURL
+				}
+				em.Compat = MergeCompat(em.Compat, cfg.Compat)
+				if ov, hasOv := cfg.ClassifierModelOverrides[em.ID]; hasOv {
+					em = applyModelOverride(em, ov)
+				}
+				em.Type = ModelTypeClassifier
+				existingByKey[typedModelKey{ModelTypeClassifier, em.ID}] = em
+			}
+			for _, em := range existing.ImageModels {
+				if baseURL != "" {
+					em.BaseURL = baseURL
+				}
+				em.Compat = MergeCompat(em.Compat, cfg.Compat)
+				if ov, hasOv := cfg.ImageModelOverrides[em.ID]; hasOv {
+					em = applyModelOverride(em, ov)
+				}
+				em.Type = ModelTypeImage
+				existingByKey[typedModelKey{ModelTypeImage, em.ID}] = em
 			}
 		}
+
+		var models []Model
+		var classifierModels []Model
+		var imageModels []Model
 		if hasExisting && len(cfg.Models) == 0 {
 			for _, em := range existing.Models {
-				models = append(models, existingByID[em.ID])
+				models = append(models, existingByKey[typedModelKey{ModelTypeChat, em.ID}])
+			}
+			for _, em := range existing.ClassifierModels {
+				classifierModels = append(classifierModels, existingByKey[typedModelKey{ModelTypeClassifier, em.ID}])
+			}
+			for _, em := range existing.ImageModels {
+				imageModels = append(imageModels, existingByKey[typedModelKey{ModelTypeImage, em.ID}])
 			}
 		} else {
-			overridden := make(map[string]bool, len(cfg.Models))
-			customModels := make([]Model, 0, len(cfg.Models))
+			overridden := make(map[typedModelKey]bool, len(cfg.Models))
+			customByType := map[ModelType][]Model{}
 			for _, cm := range cfg.Models {
-				prev, hasPrev := existingByID[cm.ID]
+				mKind := ModelTypeChat
+				switch strings.TrimSpace(cm.Type) {
+				case "", "chat":
+					mKind = ModelTypeChat
+				case "classifier":
+					mKind = ModelTypeClassifier
+				case "image":
+					mKind = ModelTypeImage
+				default:
+					problems = append(problems, fmt.Errorf("provider %q model %q: unsupported model type %q", id, cm.ID, cm.Type))
+					continue
+				}
+				key := typedModelKey{mKind, cm.ID}
+				prev, hasPrev := existingByKey[key]
+				// Settings left out come from the built-in model being overridden, else from
+				// what is known about the model ID.
+				known := prev
+				if !hasPrev {
+					known = Model{ID: cm.ID, Type: mKind}
+					if mKind == ModelTypeChat {
+						FillModelDefaults(&known)
+					}
+				}
 				ctxWin := cm.ContextWindow
 				if ctxWin <= 0 {
-					if hasPrev && prev.ContextWindow > 0 {
-						ctxWin = prev.ContextWindow
-					} else {
-						ctxWin = 128000
-					}
+					ctxWin = known.ContextWindow
+				}
+				if ctxWin <= 0 {
+					ctxWin = defaultContextWindow
 				}
 				maxTok := cm.MaxTokens
 				if maxTok <= 0 {
-					if hasPrev && prev.MaxTokens > 0 {
-						maxTok = prev.MaxTokens
-					} else {
-						maxTok = 16384
-					}
+					maxTok = min(cmp.Or(known.MaxTokens, defaultMaxTokens), ctxWin)
 				}
-				mAPI := cm.API
+				input := cm.Input
+				if len(input) == 0 {
+					input = known.Input
+				}
+				cost := known.Cost
+				if cm.Cost != nil {
+					cost = *cm.Cost
+				}
+				mAPI := strings.TrimSpace(cm.API)
 				if mAPI == "" {
 					if hasPrev && prev.API != "" {
 						mAPI = prev.API
-					} else {
+					} else if mKind == ModelTypeChat {
 						mAPI = api
 					}
 				}
+				if vErr := r.ValidateModelTypeAPI(mKind, mAPI); vErr != nil {
+					problems = append(problems, fmt.Errorf("provider %q model %q: %w", id, cm.ID, vErr))
+					continue
+				}
 				mBase := cm.BaseURL
 				if mBase == "" {
-					mBase = baseURL
+					if hasPrev && prev.BaseURL != "" && cfg.BaseURL == "" {
+						mBase = prev.BaseURL
+					} else {
+						mBase = baseURL
+					}
 				}
 				var baseCompat *Compat
 				if hasPrev {
 					baseCompat = MergeCompat(prev.Compat, cfg.Compat)
-				} else if hasExisting && len(existing.Models) > 0 {
+				} else if hasExisting && len(existing.Models) > 0 && mKind == ModelTypeChat {
 					baseCompat = MergeCompat(existing.Models[0].Compat, cfg.Compat)
 				} else {
 					baseCompat = MergeCompat(CustomCompatDefaults(mAPI, mBase), cfg.Compat)
@@ -1149,7 +1314,14 @@ func (r *Registry) LoadModelsJSON(path string) error {
 				}
 				effMap := parseReasoningEfforts(cm.ReasoningEfforts)
 				tMap := mergeThinkingMap(mergeThinkingMap(baseMap, effMap), cm.ThinkingLevelMap)
-				reasoning := cm.Reasoning || len(effMap) > 0
+				reasoning := known.Reasoning
+				if cm.Reasoning != nil {
+					reasoning = *cm.Reasoning
+				}
+				reasoning = reasoning || len(effMap) > 0
+				if !hasPrev && reasoning && len(tMap) == 0 {
+					tMap = known.ThinkingLevelMap
+				}
 
 				label := cm.Label
 				if label == "" && hasPrev {
@@ -1163,6 +1335,7 @@ func (r *Registry) LoadModelsJSON(path string) error {
 				}
 
 				built := Model{
+					Type:             mKind,
 					ID:               cm.ID,
 					Name:             cm.Name,
 					Label:            label,
@@ -1172,47 +1345,72 @@ func (r *Registry) LoadModelsJSON(path string) error {
 					BaseURL:          mBase,
 					Reasoning:        reasoning,
 					ThinkingLevelMap: tMap,
-					Input:            cm.Input,
-					Cost:             cm.Cost,
+					Input:            input,
+					Cost:             cost,
 					ContextWindow:    ctxWin,
 					MaxTokens:        maxTok,
 					Headers:          cm.Headers,
 					Compat:           compat,
 				}
-				if ov, hasOv := cfg.ModelOverrides[cm.ID]; hasOv {
-					built = applyModelOverride(built, ov)
+				switch mKind {
+				case ModelTypeClassifier:
+					if ov, hasOv := cfg.ClassifierModelOverrides[cm.ID]; hasOv {
+						built = applyModelOverride(built, ov)
+					}
+				case ModelTypeImage:
+					if ov, hasOv := cfg.ImageModelOverrides[cm.ID]; hasOv {
+						built = applyModelOverride(built, ov)
+					}
+				default:
+					if ov, hasOv := cfg.ModelOverrides[cm.ID]; hasOv {
+						built = applyModelOverride(built, ov)
+					}
 				}
-				overridden[cm.ID] = true
-				customModels = append(customModels, built)
+				overridden[key] = true
+				customByType[mKind] = append(customByType[mKind], built)
 			}
-			if hasExisting {
-				for _, em := range existing.Models {
-					if overridden[em.ID] {
-						for _, cust := range customModels {
+			mergeTypeList := func(kind ModelType, orig []Model) []Model {
+				customs := customByType[kind]
+				if !hasExisting {
+					return customs
+				}
+				var merged []Model
+				for _, em := range orig {
+					k := typedModelKey{kind, em.ID}
+					if overridden[k] {
+						for _, cust := range customs {
 							if cust.ID == em.ID {
-								models = append(models, cust)
+								merged = append(merged, cust)
 								break
 							}
 						}
 					} else {
-						models = append(models, existingByID[em.ID])
+						merged = append(merged, existingByKey[k])
 					}
 				}
-				for _, cust := range customModels {
+				for _, cust := range customs {
 					already := false
-					for _, em := range existing.Models {
+					for _, em := range orig {
 						if em.ID == cust.ID {
 							already = true
 							break
 						}
 					}
 					if !already {
-						models = append(models, cust)
+						merged = append(merged, cust)
 					}
 				}
-			} else {
-				models = customModels
+				return merged
 			}
+			var origChat, origClassifier, origImage []Model
+			if hasExisting {
+				origChat = existing.Models
+				origClassifier = existing.ClassifierModels
+				origImage = existing.ImageModels
+			}
+			models = mergeTypeList(ModelTypeChat, origChat)
+			classifierModels = mergeTypeList(ModelTypeClassifier, origClassifier)
+			imageModels = mergeTypeList(ModelTypeImage, origImage)
 		}
 		var envKeys []string
 		if hasExisting {
@@ -1241,20 +1439,22 @@ func (r *Registry) LoadModelsJSON(path string) error {
 			resolveKeyFn = existing.ResolveKey
 		}
 		r.RegisterProvider(Provider{
-			ID:         id,
-			Name:       provName,
-			BaseURL:    baseURL,
-			API:        api,
-			EnvKeys:    envKeys,
-			StaticKey:  staticKey,
-			AuthHeader: authHeader,
-			Headers:    cfg.Headers,
-			Models:     models,
-			ResolveKey: resolveKeyFn,
-			HasAuth:    hasAuthFn,
+			ID:               id,
+			Name:             provName,
+			BaseURL:          baseURL,
+			API:              api,
+			EnvKeys:          envKeys,
+			StaticKey:        staticKey,
+			AuthHeader:       authHeader,
+			Headers:          cfg.Headers,
+			Models:           models,
+			ClassifierModels: classifierModels,
+			ImageModels:      imageModels,
+			ResolveKey:       resolveKeyFn,
+			HasAuth:          hasAuthFn,
 		})
 	}
-	return nil
+	return errors.Join(problems...)
 }
 
 // CustomProviderOptions configures a custom OpenAI-compatible provider ("openai-responses" or "openai-completions").
@@ -1269,6 +1469,9 @@ type CustomProviderOptions struct {
 	Headers    map[string]string
 	Compat     *Compat
 	Models     []Model
+	// LiteralModels uses Models exactly as given. Otherwise unset fields, including a false
+	// Reasoning, are filled in from what is known about each model ID.
+	LiteralModels bool
 }
 
 // NewCustomProvider constructs a Provider for a custom OpenAI Responses or Chat Completions endpoint,
@@ -1297,11 +1500,14 @@ func NewCustomProvider(opts CustomProviderOptions) Provider {
 		if m.BaseURL == "" {
 			m.BaseURL = opts.BaseURL
 		}
+		if !opts.LiteralModels {
+			FillModelDefaults(&m)
+		}
 		if m.ContextWindow <= 0 {
-			m.ContextWindow = 128_000
+			m.ContextWindow = defaultContextWindow
 		}
 		if m.MaxTokens <= 0 {
-			m.MaxTokens = 16_384
+			m.MaxTokens = min(defaultMaxTokens, m.ContextWindow)
 		}
 		m.Compat = MergeCompat(baseCompat, m.Compat)
 		models[i] = m

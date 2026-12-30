@@ -94,6 +94,7 @@ type ToolCallContext struct {
 	Thinking    ai.ThinkingLevel
 	SessionID   string
 	SessionFile string
+	Caller      string // "model" (default) or "tools" (nested programmatic call, e.g. codemode)
 	Tools       []Tool // Callable tools for nested execution (e.g. codemode)
 	ExecuteTool ExecuteNestedToolFn
 }
@@ -112,7 +113,11 @@ type Tool struct {
 	Namespace           *ToolNamespace
 	ExecutionMode       ToolExecutionMode
 	PrepareArguments    func(args map[string]any) map[string]any
-	Execute             func(ctx context.Context, toolCallID string, params map[string]any, onUpdate ToolUpdateCallback, callCtx *ToolCallContext) (ToolResult, error)
+	// Subject optionally extracts a compact (<1 KB JSON) summary of what a tool
+	// call acted on (e.g. {"path": "..."} for write/edit) so UIs can render
+	// modified files from nested codemode scripts even when raw args were truncated.
+	Subject func(args map[string]any, outcome ToolCallOutcome) map[string]any
+	Execute func(ctx context.Context, toolCallID string, params map[string]any, onUpdate ToolUpdateCallback, callCtx *ToolCallContext) (ToolResult, error)
 }
 
 // Declaration returns the LLM-facing ToolDeclaration for t.
@@ -239,7 +244,32 @@ type LoopConfig struct {
 	BeforeToolCall     func(ctx context.Context, bctx BeforeToolCallContext) *BeforeToolCallResult
 	AfterToolCall      func(ctx context.Context, actx AfterToolCallContext) *AfterToolCallResult
 	MakeToolCallCtx    func(toolCallID string, current AgentContext, model ai.Model, thinking ai.ThinkingLevel) *ToolCallContext
+
+	// DeferToolCall is asked right before a tool call is launched (before its BeforeToolCall hook)
+	// and may skip it: with skip == true the call is not executed and a skipped tool result carrying
+	// skippedOutput (or SkippedToolCallText when empty) is recorded for it, so every tool call of
+	// the assistant message still has a result and the transcript stays valid.
+	DeferToolCall func(ctx context.Context, call ai.ContentBlock) (skip bool, skippedOutput string)
+	// SkipRemainingToolsOnSteer makes sequential tool execution ask GetSteering before each tool
+	// call it has not started yet. Once steering messages are queued, that call and the rest of the
+	// batch are skipped and the steering messages are delivered right after the tool results.
+	SkipRemainingToolsOnSteer bool
+	// MaxTurns optionally caps the number of tool-executing rounds in one run.
+	// When > 0 and reached, the round that hits MaxTurns finishes its tools and
+	// ends the run cleanly (calling OnMaxTurnsReached if set) instead of looping forever.
+	MaxTurns          int
+	OnMaxTurnsReached func(turns int)
+	// OnToolCallSettled is optionally invoked as soon as each individual tool call
+	// (including in a parallel batch) finishes, enabling crash-safe incremental
+	// receipt persistence before waiting for sibling tools.
+	OnToolCallSettled func(msg ai.Message)
+	// ToolNotFoundMessage may supply the error text for a call of a tool that is not in the model's
+	// tool set (for example one only codemode scripts reach). An empty result keeps "Tool X not found".
+	ToolNotFoundMessage func(toolName string) string
 }
+
+// SkippedToolCallText is the default output of a tool call skipped because the user queued a message.
+const SkippedToolCallText = "Skipped due to queued user message."
 
 // EventType names an AgentEvent.
 type EventType string

@@ -2,6 +2,7 @@ package ai
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -88,6 +89,9 @@ var nonRetryableLimitPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)reached (?:your monthly|today's) .*?(?:allowance|limit)`),
 	regexp.MustCompile(`(?i)Monthly Google AI Ultra allowance reached`),
 	regexp.MustCompile(`(?i)is not available on the Google AI Ultra plan`),
+	regexp.MustCompile(`\[1308\]`),
+	regexp.MustCompile(`(?i)usage_limit_(?:reached|exceeded)|usage_not_included`),
+	regexp.MustCompile(`(?i)(?:hit|reached) your (?:chatgpt |plan |plan's )?usage limit`),
 }
 
 var retryablePatterns = []*regexp.Regexp{
@@ -113,6 +117,35 @@ var retryablePatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)network.?error`),
 }
 
+// errorStatusPatterns find the HTTP status of a failed request where error messages actually
+// carry it, so digits inside request IDs, token counts or model names are never mistaken for one.
+var errorStatusPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\bAPI error \((\d{3})\)`),
+	regexp.MustCompile(`^\s*\(?(\d{3})\)?(?:[\s:,]|$)`),
+	regexp.MustCompile(`(?i)\b(?:HTTP(?:/\d(?:\.\d)?)?|status(?:[ _]?code)?)["']?\s*[:=]?\s*\(?(\d{3})\b`),
+	regexp.MustCompile(`(?i)\b(4\d\d) (?:unauthorized|payment required|forbidden)\b`),
+}
+
+// HTTPStatusFromError returns the HTTP status reported in a provider error message, or 0.
+func HTTPStatusFromError(message string) int {
+	for _, p := range errorStatusPatterns {
+		if m := p.FindStringSubmatch(message); m != nil {
+			if n, err := strconv.Atoi(m[1]); err == nil && n >= 100 && n <= 599 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+// isUnauthorizedError reports whether a request failed because its credential was rejected.
+func isUnauthorizedError(message string) bool {
+	if status := HTTPStatusFromError(message); status != 0 {
+		return status == 401
+	}
+	return strings.Contains(strings.ToLower(message), "unauthorized")
+}
+
 // IsRetryableError reports whether an assistant error message is transient and eligible
 // for session-level auto-retry (never retrying auth/401/402/quota/context-overflow errors).
 func IsRetryableError(msg Message, contextWindow int) bool {
@@ -122,9 +155,12 @@ func IsRetryableError(msg Message, contextWindow int) bool {
 	if IsContextOverflow(msg, contextWindow) {
 		return false
 	}
+	switch HTTPStatusFromError(msg.ErrorMessage) {
+	case 401, 402, 403:
+		return false
+	}
 	low := strings.ToLower(msg.ErrorMessage)
-	if strings.Contains(low, "401") || strings.Contains(low, "402") || strings.Contains(low, "403") ||
-		strings.Contains(low, "unauthorized") || strings.Contains(low, "invalid api key") ||
+	if strings.Contains(low, "unauthorized") || strings.Contains(low, "invalid api key") ||
 		strings.Contains(low, "insufficient balance") || strings.Contains(low, "authentication") {
 		return false
 	}

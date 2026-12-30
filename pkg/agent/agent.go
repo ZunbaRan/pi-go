@@ -36,6 +36,15 @@ type Options struct {
 	MaxTokens           int
 	Timeout             time.Duration
 	MaxRetries          int
+
+	// DeferToolCall, SkipRemainingToolsOnSteer, MaxTurns, OnMaxTurnsReached, OnToolCallSettled,
+	// and ToolNotFoundMessage are passed to LoopConfig as is.
+	DeferToolCall             func(ctx context.Context, call ai.ContentBlock) (skip bool, skippedOutput string)
+	SkipRemainingToolsOnSteer bool
+	MaxTurns                  int
+	OnMaxTurnsReached         func(turns int)
+	OnToolCallSettled         func(msg ai.Message)
+	ToolNotFoundMessage       func(toolName string) string
 }
 
 // Subscriber receives ordered AgentEvents synchronously during run lifecycle.
@@ -492,6 +501,13 @@ func (a *Agent) buildLoopConfigLocked() LoopConfig {
 		BeforeToolCall:  a.opts.BeforeToolCall,
 		AfterToolCall:   a.opts.AfterToolCall,
 		MakeToolCallCtx: a.opts.MakeToolCallCtx,
+
+		DeferToolCall:             a.opts.DeferToolCall,
+		SkipRemainingToolsOnSteer: a.opts.SkipRemainingToolsOnSteer,
+		MaxTurns:                  a.opts.MaxTurns,
+		OnMaxTurnsReached:         a.opts.OnMaxTurnsReached,
+		OnToolCallSettled:         a.opts.OnToolCallSettled,
+		ToolNotFoundMessage:       a.opts.ToolNotFoundMessage,
 	}
 }
 

@@ -3,6 +3,7 @@ package acp
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -42,6 +43,129 @@ type PackedMCPToolset struct {
 	Proxied   bool
 }
 
+// schemaAnnotationKeys are JSON Schema annotation keywords that carry no
+// validation meaning and may be dropped to fit the schema budget.
+var schemaAnnotationKeys = map[string]bool{
+	"description": true,
+	"title":       true,
+	"examples":    true,
+	"$comment":    true,
+}
+
+// schemaNameMapKeys are keywords whose value maps a caller-chosen NAME to a
+// subschema. The names are data, not keywords: a property called "title" or
+// "description" must survive compaction.
+var schemaNameMapKeys = map[string]bool{
+	"properties":        true,
+	"patternProperties": true,
+	"$defs":             true,
+	"definitions":       true,
+	"dependentSchemas":  true,
+}
+
+// schemaSubschemaKeys are keywords whose value is a subschema or a list of
+// subschemas.
+var schemaSubschemaKeys = map[string]bool{
+	"items":                 true,
+	"prefixItems":           true,
+	"additionalItems":       true,
+	"additionalProperties":  true,
+	"unevaluatedItems":      true,
+	"unevaluatedProperties": true,
+	"propertyNames":         true,
+	"contains":              true,
+	"not":                   true,
+	"if":                    true,
+	"then":                  true,
+	"else":                  true,
+	"allOf":                 true,
+	"anyOf":                 true,
+	"oneOf":                 true,
+}
+
+func deepCopyJSON(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		for k, e := range tv {
+			out[k] = deepCopyJSON(e)
+		}
+		return out
+	case []any:
+		out := make([]any, len(tv))
+		for i, e := range tv {
+			out[i] = deepCopyJSON(e)
+		}
+		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(tv))
+		for i, e := range tv {
+			out[i], _ = deepCopyJSON(e).(map[string]any)
+		}
+		return out
+	case []string:
+		return append([]string(nil), tv...)
+	default:
+		return v
+	}
+}
+
+// compactSchemaValue copies a subschema position (a schema, a boolean, or a
+// list of schemas).
+func compactSchemaValue(v any, strip bool) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		return cloneSchemaMap(tv, strip)
+	case []any:
+		out := make([]any, len(tv))
+		for i, e := range tv {
+			out[i] = compactSchemaValue(e, strip)
+		}
+		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(tv))
+		for i, e := range tv {
+			out[i] = cloneSchemaMap(e, strip)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// cloneSchemaMap deep-copies a JSON Schema node. With stripDesc it drops the
+// annotation keywords of the node itself and of every subschema, but only in
+// keyword position: the keys of "properties", "patternProperties", "$defs",
+// "definitions" and "dependentSchemas" are names and are always kept, and
+// data-valued keywords ("enum", "const", "default", "required", ...) are
+// copied verbatim.
+func cloneSchemaMap(m map[string]any, stripDesc bool) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if stripDesc && schemaAnnotationKeys[k] {
+			continue
+		}
+		switch {
+		case schemaNameMapKeys[k]:
+			named, ok := v.(map[string]any)
+			if !ok {
+				out[k] = deepCopyJSON(v)
+				continue
+			}
+			cp := make(map[string]any, len(named))
+			for name, sub := range named {
+				cp[name] = compactSchemaValue(sub, stripDesc)
+			}
+			out[k] = cp
+		case schemaSubschemaKeys[k]:
+			out[k] = compactSchemaValue(v, stripDesc)
+		default:
+			out[k] = deepCopyJSON(v)
+		}
+	}
+	return out
+}
+
 func ensureMCPInputSchema(params map[string]any, stripDescriptions bool) map[string]any {
 	if len(params) == 0 {
 		return map[string]any{
@@ -59,32 +183,6 @@ func ensureMCPInputSchema(params map[string]any, stripDescriptions bool) map[str
 		}
 	}
 	return cp
-}
-
-func cloneSchemaMap(m map[string]any, stripDesc bool) map[string]any {
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		if stripDesc && (k == "description" || k == "title" || k == "examples" || k == "$comment") {
-			continue
-		}
-		switch tv := v.(type) {
-		case map[string]any:
-			out[k] = cloneSchemaMap(tv, stripDesc)
-		case []any:
-			arr := make([]any, len(tv))
-			for i, elem := range tv {
-				if em, ok := elem.(map[string]any); ok {
-					arr[i] = cloneSchemaMap(em, stripDesc)
-				} else {
-					arr[i] = elem
-				}
-			}
-			out[k] = arr
-		default:
-			out[k] = v
-		}
-	}
-	return out
 }
 
 func clipRunes(s string, maxRunes int) string {
@@ -110,15 +208,22 @@ func serializedToolsLen(tools []MCPToolWire) int {
 // When the full schema exceeds budget, it first compacts nested schema descriptions and then
 // falls back to exposing `<ns>_list_tools` + `<ns>_call_tool` proxy tools alongside as many
 // direct tools as fit within budget (matching DS-Bot's packMcpTools).
+// Declarations with a blank name, and repeats of a name, are left out.
 func PackMCPTools(decls []ai.ToolDeclaration, namespace string, budget int) PackedMCPToolset {
 	ns := strings.TrimSpace(namespace)
 	if ns == "" {
 		ns = defaultMCPNamespace
 	}
+	// kept[i] is the declaration behind full[i]: the two stay index-aligned
+	// however many declarations were skipped.
+	kept := make([]ai.ToolDeclaration, 0, len(decls))
 	full := make([]MCPToolWire, 0, len(decls))
 	byName := make(map[string]MCPToolWire, len(decls))
 	for _, d := range decls {
 		if strings.TrimSpace(d.Name) == "" {
+			continue
+		}
+		if _, dup := byName[d.Name]; dup {
 			continue
 		}
 		w := MCPToolWire{
@@ -126,6 +231,7 @@ func PackMCPTools(decls []ai.ToolDeclaration, namespace string, budget int) Pack
 			Description: d.Description,
 			InputSchema: ensureMCPInputSchema(d.Parameters, false),
 		}
+		kept = append(kept, d)
 		full = append(full, w)
 		byName[d.Name] = w
 	}
@@ -140,12 +246,9 @@ func PackMCPTools(decls []ai.ToolDeclaration, namespace string, budget int) Pack
 		}
 	}
 
-	// Pass 1: compact descriptions & strip nested schema property descriptions.
+	// Pass 1: compact descriptions & strip nested schema annotation keywords.
 	compact := make([]MCPToolWire, len(full))
-	for i, d := range decls {
-		if i >= len(full) {
-			break
-		}
+	for i, d := range kept {
 		compact[i] = MCPToolWire{
 			Name:        full[i].Name,
 			Description: clipRunes(d.Description, 140),
@@ -212,10 +315,46 @@ func PackMCPTools(decls []ai.ToolDeclaration, namespace string, budget int) Pack
 	}
 }
 
+// MCPImageContent is one base64 image in a tool result.
+type MCPImageContent struct {
+	// Data is the base64 payload (no data: URL header).
+	Data     string
+	MimeType string
+}
+
 // MCPToolResult carries the tool execution output returned to `agy acp` over loopback HTTP MCP.
 type MCPToolResult struct {
-	Text    string
+	Text string
+	// Images are returned as real MCP image content blocks.
+	Images  []MCPImageContent
 	IsError bool
+}
+
+// contentBlocks renders the result as MCP `content`: a text block (always
+// present when there is text or nothing else) followed by image blocks.
+func (r MCPToolResult) contentBlocks() []map[string]any {
+	blocks := make([]map[string]any, 0, 1+len(r.Images))
+	var images []map[string]any
+	for _, img := range r.Images {
+		data := img.Data
+		if strings.HasPrefix(data, "data:") {
+			if i := strings.IndexByte(data, ','); i >= 0 {
+				data = data[i+1:]
+			}
+		}
+		if data == "" {
+			continue
+		}
+		mime := img.MimeType
+		if mime == "" {
+			mime = "image/png"
+		}
+		images = append(images, map[string]any{"type": "image", "data": data, "mimeType": mime})
+	}
+	if r.Text != "" || len(images) == 0 {
+		blocks = append(blocks, map[string]any{"type": "text", "text": r.Text})
+	}
+	return append(blocks, images...)
 }
 
 // MCPCallHandler handles an incoming `tools/call` from `agy acp`.
@@ -230,10 +369,35 @@ type LoopbackMCPServer struct {
 	url       string
 	ln        net.Listener
 	srv       *http.Server
+	closed    chan struct{}
+	closeOnce sync.Once
 
-	mu     sync.RWMutex
-	packed PackedMCPToolset
-	onCall MCPCallHandler
+	mu         sync.RWMutex
+	serverName string
+	packed     PackedMCPToolset
+	toolsSig   string
+	onCall     MCPCallHandler
+	// listeners are the open server->client SSE streams (GET /mcp).
+	listeners map[chan []byte]struct{}
+	// inflight maps a tools/call request id to its cancel func, so a
+	// `notifications/cancelled` from the client releases the pending call.
+	inflight map[string]context.CancelFunc
+}
+
+// NewSessionMCPServerName returns prefix plus a random per-session suffix
+// (e.g. "pi_3fa9c2d1"). The loopback MCP server is registered with the agent
+// under this name, so a tool call is recognized as host-owned by a name the
+// model cannot predict or put into an argument of some other tool.
+func NewSessionMCPServerName(prefix string) (string, error) {
+	p := strings.TrimSpace(prefix)
+	if p == "" {
+		p = defaultMCPNamespace
+	}
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return p + "_" + hex.EncodeToString(b[:]), nil
 }
 
 // StartLoopbackMCPServer starts an authenticated loopback-only HTTP MCP server on 127.0.0.1:0.
@@ -257,14 +421,19 @@ func StartLoopbackMCPServer(namespace string, decls []ai.ToolDeclaration, budget
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	s := &LoopbackMCPServer{
-		namespace: namespace,
-		budget:    budget,
-		token:     token,
-		port:      port,
-		url:       fmt.Sprintf("http://127.0.0.1:%d/mcp", port),
-		ln:        ln,
-		packed:    PackMCPTools(decls, namespace, budget),
-		onCall:    onCall,
+		namespace:  namespace,
+		serverName: namespace,
+		budget:     budget,
+		token:      token,
+		port:       port,
+		url:        fmt.Sprintf("http://127.0.0.1:%d/mcp", port),
+		ln:         ln,
+		closed:     make(chan struct{}),
+		packed:     PackMCPTools(decls, namespace, budget),
+		toolsSig:   ToolsSignature(decls),
+		onCall:     onCall,
+		listeners:  make(map[chan []byte]struct{}),
+		inflight:   make(map[string]context.CancelFunc),
 	}
 
 	mux := http.NewServeMux()
@@ -278,20 +447,98 @@ func StartLoopbackMCPServer(namespace string, decls []ai.ToolDeclaration, budget
 	return s, nil
 }
 
+// ToolsSignature is a stable hash of a tool list (names, descriptions and
+// parameter schemas, in order).
+func ToolsSignature(decls []ai.ToolDeclaration) string {
+	h := sha256.New()
+	for _, d := range decls {
+		if strings.TrimSpace(d.Name) == "" {
+			continue
+		}
+		h.Write([]byte(ai.CanonicalDeclarationJSON(d)))
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
 // URL returns the loopback Streamable HTTP MCP URL (`http://127.0.0.1:<port>/mcp`).
 func (s *LoopbackMCPServer) URL() string { return s.url }
 
 // Token returns the per-session Bearer secret.
 func (s *LoopbackMCPServer) Token() string { return s.token }
 
-// Namespace returns the MCP server name registered in `session/new` (default `"pi"`).
+// Namespace returns the prefix of the proxy meta-tools (`<ns>_list_tools`, `<ns>_call_tool`; default `"pi"`).
 func (s *LoopbackMCPServer) Namespace() string { return s.namespace }
 
-// UpdateTools updates the active tool declarations served by `tools/list`.
-func (s *LoopbackMCPServer) UpdateTools(decls []ai.ToolDeclaration) {
+// ServerName returns the MCP server name registered in `session/new`. It is
+// the namespace unless SetServerName bound a per-session name.
+func (s *LoopbackMCPServer) ServerName() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.serverName
+}
+
+// SetServerName binds the name the server is registered under with the agent
+// (see NewSessionMCPServerName). Call it before ACPServerSpec.
+func (s *LoopbackMCPServer) SetServerName(name string) {
+	if strings.TrimSpace(name) == "" {
+		return
+	}
 	s.mu.Lock()
-	s.packed = PackMCPTools(decls, s.namespace, s.budget)
+	s.serverName = strings.TrimSpace(name)
 	s.mu.Unlock()
+}
+
+// HasTool reports whether name is a tool this server currently answers for:
+// one of the host's tools, or one of the two proxy meta-tools.
+func (s *LoopbackMCPServer) HasTool(name string) bool {
+	if name == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, ok := s.packed.ByName[name]; ok {
+		return true
+	}
+	return name == s.namespace+"_list_tools" || name == s.namespace+"_call_tool"
+}
+
+// UpdateTools updates the active tool declarations served by `tools/list`.
+// When the list changed, every connected client is sent
+// `notifications/tools/list_changed`. It reports whether the list changed and
+// how many clients were told.
+func (s *LoopbackMCPServer) UpdateTools(decls []ai.ToolDeclaration) (changed bool, notified int) {
+	sig := ToolsSignature(decls)
+	s.mu.Lock()
+	if sig == s.toolsSig {
+		s.mu.Unlock()
+		return false, 0
+	}
+	s.toolsSig = sig
+	s.packed = PackMCPTools(decls, s.namespace, s.budget)
+	targets := make([]chan []byte, 0, len(s.listeners))
+	for ch := range s.listeners {
+		targets = append(targets, ch)
+	}
+	s.mu.Unlock()
+
+	msg := []byte(`{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`)
+	for _, ch := range targets {
+		select {
+		case ch <- msg:
+			notified++
+		default:
+		}
+	}
+	return true, notified
+}
+
+// ListenerCount reports how many clients hold the server->client stream open
+// (and so can be told about a changed tool list).
+func (s *LoopbackMCPServer) ListenerCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.listeners)
 }
 
 // SetCallHandler updates the active turn's tool call handler.
@@ -305,7 +552,7 @@ func (s *LoopbackMCPServer) SetCallHandler(fn MCPCallHandler) {
 func (s *LoopbackMCPServer) ACPServerSpec() map[string]any {
 	return map[string]any{
 		"type": "http",
-		"name": s.namespace,
+		"name": s.ServerName(),
 		"url":  s.url,
 		"headers": []map[string]string{
 			{"name": "Authorization", "value": "Bearer " + s.token},
@@ -313,11 +560,19 @@ func (s *LoopbackMCPServer) ACPServerSpec() map[string]any {
 	}
 }
 
-// Close shuts down the loopback HTTP listener immediately.
+// Close shuts down the loopback HTTP listener immediately and releases every
+// pending tool call.
 func (s *LoopbackMCPServer) Close() error {
 	if s == nil {
 		return nil
 	}
+	s.closeOnce.Do(func() { close(s.closed) })
+	s.mu.Lock()
+	for id, cancel := range s.inflight {
+		cancel()
+		delete(s.inflight, id)
+	}
+	s.mu.Unlock()
 	_ = s.srv.Close()
 	return s.ln.Close()
 }
@@ -350,6 +605,49 @@ func (s *LoopbackMCPServer) isAuthorized(authHeader string) bool {
 	return subtle.ConstantTimeCompare([]byte(authHeader), []byte(want)) == 1
 }
 
+var supportedMCPProtocolVersions = map[string]bool{
+	"2024-11-05": true,
+	"2025-03-26": true,
+	"2025-06-18": true,
+}
+
+// serveEventStream is the Streamable HTTP server->client stream: it stays
+// open and carries `notifications/tools/list_changed`.
+func (s *LoopbackMCPServer) serveEventStream(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok || !strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ch := make(chan []byte, 8)
+	s.mu.Lock()
+	s.listeners[ch] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.listeners, ch)
+		s.mu.Unlock()
+	}()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-s.closed:
+			return
+		case msg := <-ch:
+			if _, err := fmt.Fprintf(w, "event: message\ndata: %s\n\n", msg); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
 func (s *LoopbackMCPServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	// 1. Strict DNS-rebinding & cross-origin browser request guards
 	if !s.isValidHostHeader(r.Host) || !s.isValidOriginHeader(r.Header.Get("Origin")) {
@@ -367,8 +665,7 @@ func (s *LoopbackMCPServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	case http.MethodGet:
-		// Streamable HTTP MCP allows 405 when server-initiated SSE stream is not offered.
-		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		s.serveEventStream(w, r)
 		return
 	case http.MethodPost:
 	default:
@@ -389,16 +686,26 @@ func (s *LoopbackMCPServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	hasID := len(req.ID) > 0 && string(req.ID) != "null"
 	if !hasID {
+		if req.Method == "notifications/cancelled" {
+			s.cancelInflight(req.Params)
+		}
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 
 	switch req.Method {
 	case "initialize":
+		version := "2024-11-05"
+		var initParams struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		if json.Unmarshal(req.Params, &initParams) == nil && supportedMCPProtocolVersions[initParams.ProtocolVersion] {
+			version = initParams.ProtocolVersion
+		}
 		writeMCPRPCResult(w, req.ID, map[string]any{
-			"protocolVersion": "2024-11-05",
+			"protocolVersion": version,
 			"capabilities": map[string]any{
-				"tools": map[string]any{"listChanged": false},
+				"tools": map[string]any{"listChanged": true},
 			},
 			"serverInfo": map[string]any{
 				"name":    "pi-go-acp-mcp",
@@ -413,6 +720,9 @@ func (s *LoopbackMCPServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.RLock()
 		exposed := s.packed.Exposed
 		s.mu.RUnlock()
+		if exposed == nil {
+			exposed = []MCPToolWire{}
+		}
 		writeMCPRPCResult(w, req.ID, map[string]any{
 			"tools": exposed,
 		})
@@ -426,10 +736,49 @@ func (s *LoopbackMCPServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			writeMCPRPCError(w, req.ID, -32602, "Invalid tools/call params")
 			return
 		}
-		s.handleToolCall(r.Context(), w, req.ID, callParams.Name, callParams.Arguments)
+		// The call is released when the HTTP request goes away, when the
+		// client sends notifications/cancelled for it, or when the server closes.
+		callCtx, cancel := context.WithCancel(r.Context())
+		idKey := normalizeRPCIDKey(req.ID)
+		s.mu.Lock()
+		s.inflight[idKey] = cancel
+		s.mu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			delete(s.inflight, idKey)
+			s.mu.Unlock()
+			cancel()
+		}()
+		s.handleToolCall(callCtx, w, req.ID, callParams.Name, callParams.Arguments)
 
 	default:
 		writeMCPRPCError(w, req.ID, -32601, "Method not found: "+req.Method)
+	}
+}
+
+// cancelInflight handles `notifications/cancelled`: the named request's
+// pending tool call is released.
+func (s *LoopbackMCPServer) cancelInflight(params json.RawMessage) {
+	var p struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	if json.Unmarshal(params, &p) != nil || len(p.RequestID) == 0 {
+		return
+	}
+	idKey := normalizeRPCIDKey(p.RequestID)
+	s.mu.Lock()
+	cancel := s.inflight[idKey]
+	delete(s.inflight, idKey)
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func mcpTextResult(text string, isError bool) map[string]any {
+	return map[string]any{
+		"content": []map[string]any{{"type": "text", "text": text}},
+		"isError": isError,
 	}
 }
 
@@ -454,17 +803,14 @@ func (s *LoopbackMCPServer) handleToolCall(ctx context.Context, w http.ResponseW
 				}
 			}
 		}
-		var list []MCPToolWire
+		list := []MCPToolWire{}
 		for _, t := range packed.All {
 			if len(filter) == 0 || filter[t.Name] {
 				list = append(list, t)
 			}
 		}
 		encoded, _ := json.MarshalIndent(list, "", "  ")
-		writeMCPRPCResult(w, id, map[string]any{
-			"content": []map[string]any{{"type": "text", "text": string(encoded)}},
-			"isError": false,
-		})
+		writeMCPRPCResult(w, id, mcpTextResult(string(encoded), false))
 		return
 	}
 
@@ -490,30 +836,21 @@ func (s *LoopbackMCPServer) handleToolCall(ctx context.Context, w http.ResponseW
 	}
 
 	if _, exists := packed.ByName[targetName]; !exists {
-		writeMCPRPCResult(w, id, map[string]any{
-			"content": []map[string]any{{"type": "text", "text": fmt.Sprintf("Unknown tool %q", targetName)}},
-			"isError": true,
-		})
+		writeMCPRPCResult(w, id, mcpTextResult(fmt.Sprintf("Unknown tool %q", targetName), true))
 		return
 	}
 	if handler == nil {
-		writeMCPRPCResult(w, id, map[string]any{
-			"content": []map[string]any{{"type": "text", "text": "No active tool call handler"}},
-			"isError": true,
-		})
+		writeMCPRPCResult(w, id, mcpTextResult("No active tool call handler", true))
 		return
 	}
 
 	res, err := handler(ctx, targetName, targetArgs)
 	if err != nil {
-		writeMCPRPCResult(w, id, map[string]any{
-			"content": []map[string]any{{"type": "text", "text": err.Error()}},
-			"isError": true,
-		})
+		writeMCPRPCResult(w, id, mcpTextResult(err.Error(), true))
 		return
 	}
 	writeMCPRPCResult(w, id, map[string]any{
-		"content": []map[string]any{{"type": "text", "text": res.Text}},
+		"content": res.contentBlocks(),
 		"isError": res.IsError,
 	})
 }

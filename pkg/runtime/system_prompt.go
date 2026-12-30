@@ -101,7 +101,23 @@ func loadContextFileFromDir(dir string) *ContextFile {
 	return nil
 }
 
+// canonicalPathKey returns the identity of p for deduplication: its absolute path with symlinks
+// resolved, so one file reached through a symlinked directory or a symlinked file counts once
+// (Pi 1.10.0). A path that cannot be resolved (it does not exist, for example) is keyed by its
+// cleaned absolute form.
+func canonicalPathKey(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	return abs
+}
+
 // LoadProjectContextFiles walks from agentDir and cwd ancestors collecting AGENTS.md / CLAUDE.md.
+// A file the agent dir and an ancestor directory both reach (through a symlink) is added once.
 func LoadProjectContextFiles(cwd, agentDir string) []ContextFile {
 	var out []ContextFile
 	seen := make(map[string]bool)
@@ -110,7 +126,7 @@ func LoadProjectContextFiles(cwd, agentDir string) []ContextFile {
 		if absAgent, err := filepath.Abs(agentDir); err == nil {
 			if cf := loadContextFileFromDir(absAgent); cf != nil {
 				out = append(out, *cf)
-				seen[cf.Path] = true
+				seen[canonicalPathKey(cf.Path)] = true
 			}
 		}
 	}
@@ -122,9 +138,11 @@ func LoadProjectContextFiles(cwd, agentDir string) []ContextFile {
 	var ancestors []ContextFile
 	cur := absCwd
 	for {
-		if cf := loadContextFileFromDir(cur); cf != nil && !seen[cf.Path] {
-			ancestors = append([]ContextFile{*cf}, ancestors...)
-			seen[cf.Path] = true
+		if cf := loadContextFileFromDir(cur); cf != nil {
+			if key := canonicalPathKey(cf.Path); !seen[key] {
+				ancestors = append([]ContextFile{*cf}, ancestors...)
+				seen[key] = true
+			}
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -298,9 +316,16 @@ func BuildSystemPromptSections(opts SystemPromptOptions) (orderedKeys []string, 
 	if opts.Cwd != "" {
 		put("cwd", filepath.ToSlash(opts.Cwd))
 	}
-	for k, v := range opts.CustomSections {
-		if v != "" && k != "preamble" {
-			put(k, v)
+	if len(opts.CustomSections) > 0 {
+		customKeys := make([]string, 0, len(opts.CustomSections))
+		for k, v := range opts.CustomSections {
+			if v != "" && k != "preamble" {
+				customKeys = append(customKeys, k)
+			}
+		}
+		slices.Sort(customKeys)
+		for _, k := range customKeys {
+			put(k, opts.CustomSections[k])
 		}
 	}
 	return keys, sections

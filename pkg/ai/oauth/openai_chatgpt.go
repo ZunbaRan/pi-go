@@ -14,7 +14,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"pi-go/pkg/ai"
 )
@@ -54,25 +53,39 @@ type ChatGPTCallbackResult struct {
 	ClientID string
 }
 
+var (
+	errOAuthStateMissing  = errors.New("missing OAuth state")
+	errOAuthStateMismatch = errors.New("OAuth state mismatch")
+)
+
+// authorizationDeniedError is an "error" parameter returned by the authorization server.
+type authorizationDeniedError string
+
+func (e authorizationDeniedError) Error() string {
+	return "ChatGPT authorization failed: " + string(e)
+}
+
 // ParseOpenAIChatGPTCallback validates query parameters from OpenAI's dynamic-client OAuth callback.
 func ParseOpenAIChatGPTCallback(u *url.URL, expectedState string) (ChatGPTCallbackResult, error) {
 	if u == nil {
 		return ChatGPTCallbackResult{}, errors.New("invalid callback URL")
 	}
 	q := u.Query()
+	// Check state before anything else: only the real authorization server knows it, so a
+	// forged callback must not be able to report a failure.
+	state := q.Get("state")
+	if state == "" {
+		return ChatGPTCallbackResult{}, errOAuthStateMissing
+	}
+	if state != expectedState {
+		return ChatGPTCallbackResult{}, errOAuthStateMismatch
+	}
 	if errParam := strings.TrimSpace(q.Get("error")); errParam != "" {
-		return ChatGPTCallbackResult{}, fmt.Errorf("ChatGPT authorization failed: %s", errParam)
+		return ChatGPTCallbackResult{}, authorizationDeniedError(errParam)
 	}
 	code := strings.TrimSpace(q.Get("code"))
 	if code == "" {
 		return ChatGPTCallbackResult{}, errors.New("missing authorization code")
-	}
-	state := q.Get("state")
-	if state == "" {
-		return ChatGPTCallbackResult{}, errors.New("missing OAuth state")
-	}
-	if state != expectedState {
-		return ChatGPTCallbackResult{}, errors.New("OAuth state mismatch")
 	}
 	clientID := strings.TrimSpace(q.Get("client_id"))
 	if clientID == "" {
@@ -122,7 +135,7 @@ func resolveOpenAIChatGPTOptions(opts OpenAIChatGPTOptions) OpenAIChatGPTOptions
 		opts.Resource = OpenAIAPIResource
 	}
 	if opts.HTTPClient == nil {
-		opts.HTTPClient = &http.Client{Timeout: 30 * time.Second}
+		opts.HTTPClient = newHTTPClient()
 	}
 	return opts
 }
@@ -163,15 +176,20 @@ func LoginOpenAIChatGPT(ctx context.Context, interaction Interaction, opts OpenA
 	}
 
 	bindAddr := fmt.Sprintf("%s:%d", opts.CallbackHost, opts.CallbackPort)
-	ln, err := net.Listen("tcp", bindAddr)
-	if err != nil {
-		if errors.Is(err, syscall.EADDRINUSE) {
-			return ai.Credential{}, fmt.Errorf("port %d is in use, probably by an unfinished login in another pi session or by the Codex CLI; cancel that login and try again", opts.CallbackPort)
+	ln, listenErr := net.Listen("tcp", bindAddr)
+	callbackPort := opts.CallbackPort
+	if listenErr == nil {
+		callbackPort = ln.Addr().(*net.TCPAddr).Port
+	} else {
+		interaction.notifyCallbackUnavailable(opts.CallbackPort, listenErr)
+		if interaction.PromptManualInput == nil {
+			if errors.Is(listenErr, syscall.EADDRINUSE) {
+				return ai.Credential{}, fmt.Errorf("port %d is in use, probably by an unfinished login in another pi session or by the Codex CLI; cancel that login and try again", opts.CallbackPort)
+			}
+			return ai.Credential{}, fmt.Errorf("starting OAuth callback listener on %s: %w", bindAddr, listenErr)
 		}
-		return ai.Credential{}, fmt.Errorf("starting OAuth callback listener on %s: %w", bindAddr, err)
 	}
-	actualPort := ln.Addr().(*net.TCPAddr).Port
-	redirectURI := fmt.Sprintf("http://127.0.0.1:%d%s", actualPort, DefaultCallbackPath)
+	redirectURI := fmt.Sprintf("http://127.0.0.1:%d%s", callbackPort, DefaultCallbackPath)
 
 	type cbOutcome struct {
 		res ChatGPTCallbackResult
@@ -186,12 +204,13 @@ func LoginOpenAIChatGPT(ctx context.Context, interaction Interaction, opts OpenA
 	mux := http.NewServeMux()
 	mux.HandleFunc(DefaultCallbackPath, func(w http.ResponseWriter, r *http.Request) {
 		u := *r.URL
-		if errParam := strings.TrimSpace(u.Query().Get("error")); errParam != "" {
-			writeOAuthHTML(w, http.StatusBadRequest, "ChatGPT was not connected.", "Error: "+errParam)
-			deliver(cbOutcome{err: fmt.Errorf("ChatGPT authorization failed: %s", errParam)})
+		res, parseErr := ParseOpenAIChatGPTCallback(&u, state)
+		var denied authorizationDeniedError
+		if errors.As(parseErr, &denied) {
+			writeOAuthHTML(w, http.StatusBadRequest, "ChatGPT was not connected.", "Error: "+string(denied))
+			deliver(cbOutcome{err: parseErr})
 			return
 		}
-		res, parseErr := ParseOpenAIChatGPTCallback(&u, state)
 		if parseErr != nil {
 			// Do not terminate the server on stray requests with mismatched state; return 400 HTML.
 			writeOAuthHTML(w, http.StatusBadRequest, parseErr.Error(), "")
@@ -204,18 +223,20 @@ func LoginOpenAIChatGPT(ctx context.Context, interaction Interaction, opts OpenA
 		writeOAuthHTML(w, http.StatusNotFound, "Callback route not found.", "")
 	})
 
-	srv := &http.Server{Handler: mux}
-	// Disable keep-alives so spare browser connections never linger into subsequent logins.
-	srv.SetKeepAlivesEnabled(false)
-	go func() {
-		if sErr := srv.Serve(ln); sErr != nil && !errors.Is(sErr, http.ErrServerClosed) {
-			deliver(cbOutcome{err: sErr})
-		}
-	}()
-	defer func() {
-		_ = srv.Close()
-		_ = ln.Close()
-	}()
+	if listenErr == nil {
+		srv := &http.Server{Handler: mux}
+		// Disable keep-alives so spare browser connections never linger into subsequent logins.
+		srv.SetKeepAlivesEnabled(false)
+		go func() {
+			if sErr := srv.Serve(ln); sErr != nil && !errors.Is(sErr, http.ErrServerClosed) {
+				deliver(cbOutcome{err: sErr})
+			}
+		}()
+		defer func() {
+			_ = srv.Close()
+			_ = ln.Close()
+		}()
+	}
 
 	authURL, err := url.Parse(opts.AuthorizeURL)
 	if err != nil {

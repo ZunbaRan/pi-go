@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"pi-go/pkg/agent"
 	"pi-go/pkg/ai"
@@ -41,9 +42,10 @@ func withFileLock[T any](absPath string, fn func() (T, error)) (T, error) {
 	return fn()
 }
 
-// ResolvePath resolves p against cwd, expanding leading "~".
+// ResolvePath resolves p against cwd, expanding leading "~". The path is used as written
+// (Pi 1.11.0): a leading "@" is kept ("@types/global.d.ts") and Unicode spaces such as U+3000
+// are not flattened ("会議　メモ.md"). Tools that open an existing entry use ResolveExistingPath.
 func ResolvePath(p, cwd string) string {
-	p = strings.TrimPrefix(p, "@")
 	if p == "~" {
 		if h, err := os.UserHomeDir(); err == nil {
 			return h
@@ -135,7 +137,7 @@ func NewReadToolWithOptions(defaultCwd string, autoResizeImages bool) agent.Tool
 			if callCtx != nil && callCtx.Cwd != "" {
 				cwd = callCtx.Cwd
 			}
-			absPath := ResolvePath(rawPath, cwd)
+			absPath := ResolveExistingPath(rawPath, cwd)
 			data, err := os.ReadFile(absPath)
 			if err != nil {
 				return agent.ToolResult{}, err
@@ -148,18 +150,20 @@ func NewReadToolWithOptions(defaultCwd string, autoResizeImages bool) agent.Tool
 						StructuredContent: proc.Message,
 					}, nil
 				}
-				note := fmt.Sprintf("Read image file [%s]", proc.MIMEType)
+				note := fmt.Sprintf("Read image file %s [%s]", rawPath, proc.MIMEType)
 				for _, h := range proc.Hints {
 					note += "\n" + h
 				}
+				var imgDetails any
 				if callCtx != nil && callCtx.Model.ID != "" && !callCtx.Model.SupportsImages() {
-					note += "\n[Current model does not support images. The image will be omitted from this request.]"
+					imgDetails = map[string]any{"imageUnsupportedByModel": callCtx.Model.ID}
 				}
 				return agent.ToolResult{
 					Content: []ai.ContentBlock{
 						ai.TextBlock(note),
 						ai.ImageBlock(proc.Data, proc.MIMEType),
 					},
+					Details: imgDetails,
 					StructuredContent: map[string]any{
 						"type":     "image",
 						"data":     proc.Data,
@@ -248,6 +252,12 @@ func NewWriteTool(defaultCwd string) agent.Tool {
 			},
 			"required": []any{"path", "content"},
 		},
+		Subject: func(args map[string]any, _ agent.ToolCallOutcome) map[string]any {
+			if p, _ := args["path"].(string); strings.TrimSpace(p) != "" {
+				return map[string]any{"path": p}
+			}
+			return nil
+		},
 		Execute: func(ctx context.Context, _ string, params map[string]any, _ agent.ToolUpdateCallback, callCtx *agent.ToolCallContext) (agent.ToolResult, error) {
 			rawPath, _ := params["path"].(string)
 			content, _ := params["content"].(string)
@@ -263,7 +273,7 @@ func NewWriteTool(defaultCwd string) agent.Tool {
 				if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
 					return agent.ToolResult{}, err
 				}
-				if err := os.WriteFile(absPath, []byte(content), 0o644); err != nil {
+				if err := WriteFileAtomic(absPath, []byte(content), 0o644); err != nil {
 					return agent.ToolResult{}, err
 				}
 				return agent.TextToolResult(fmt.Sprintf("Successfully wrote to %s", rawPath)), nil
@@ -312,19 +322,75 @@ func prepareEditArgs(args map[string]any) map[string]any {
 	return cp
 }
 
-func normalizeFuzzy(s string) string {
-	lines := strings.Split(s, "\n")
-	for i := range lines {
-		lines[i] = strings.TrimRight(lines[i], " \t")
+// fuzzyRuneReplacements maps typographic punctuation and Unicode spaces to the ASCII character
+// fuzzy matching compares them as.
+var fuzzyRuneReplacements = map[rune]byte{
+	'\u2018': '\'', '\u2019': '\'', '\u201A': '\'', '\u201B': '\'',
+	'\u201C': '"', '\u201D': '"', '\u201E': '"', '\u201F': '"',
+	'\u2010': '-', '\u2011': '-', '\u2012': '-', '\u2013': '-', '\u2014': '-', '\u2015': '-', '\u2212': '-',
+	'\u00A0': ' ', '\u202F': ' ', '\u205F': ' ', '\u3000': ' ',
+}
+
+// normalizeFuzzyWithMap returns s normalized for fuzzy matching (trailing spaces and tabs trimmed
+// from every line, typographic quotes/dashes and Unicode spaces folded to ASCII) together with
+// offsets, where offsets[i] is the byte index in s that byte i of norm came from and
+// offsets[len(norm)] == len(s). A match found in norm can so be spliced into s itself, leaving
+// every byte outside the matched span untouched.
+func normalizeFuzzyWithMap(s string) (norm string, offsets []int) {
+	var b strings.Builder
+	b.Grow(len(s))
+	offsets = make([]int, 0, len(s)+1)
+	lineStart := 0
+	for {
+		lineEnd := len(s)
+		hasNewline := false
+		if nl := strings.IndexByte(s[lineStart:], '\n'); nl >= 0 {
+			lineEnd = lineStart + nl
+			hasNewline = true
+		}
+		contentEnd := lineStart + len(strings.TrimRight(s[lineStart:lineEnd], " \t"))
+		for i := lineStart; i < contentEnd; {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if rep, ok := fuzzyRuneReplacements[r]; ok {
+				offsets = append(offsets, i)
+				b.WriteByte(rep)
+			} else {
+				for k := 0; k < size; k++ {
+					offsets = append(offsets, i+k)
+				}
+				b.WriteString(s[i : i+size])
+			}
+			i += size
+		}
+		if !hasNewline {
+			break
+		}
+		offsets = append(offsets, lineEnd)
+		b.WriteByte('\n')
+		lineStart = lineEnd + 1
 	}
-	joined := strings.Join(lines, "\n")
-	replacer := strings.NewReplacer(
-		"\u2018", "'", "\u2019", "'", "\u201A", "'", "\u201B", "'",
-		"\u201C", `"`, "\u201D", `"`, "\u201E", `"`, "\u201F", `"`,
-		"\u2010", "-", "\u2011", "-", "\u2012", "-", "\u2013", "-", "\u2014", "-", "\u2015", "-", "\u2212", "-",
-		"\u00A0", " ", "\u202F", " ", "\u205F", " ", "\u3000", " ",
-	)
-	return replacer.Replace(joined)
+	offsets = append(offsets, len(s))
+	return b.String(), offsets
+}
+
+func normalizeFuzzy(s string) string {
+	norm, _ := normalizeFuzzyWithMap(s)
+	return norm
+}
+
+// fuzzySpanToOriginal maps the half-open span [start, end) of norm (start < end) back to the bytes
+// of the original string it was normalized from. The span ends right after the source of its last
+// byte, so whitespace that normalization trimmed after the match stays outside the span.
+func fuzzySpanToOriginal(original string, offsets []int, start, end int) (origStart, origEnd int) {
+	origStart = offsets[start]
+	last := offsets[end-1]
+	origEnd = last + 1
+	if r, size := utf8.DecodeRuneInString(original[last:]); size > 1 {
+		if _, folded := fuzzyRuneReplacements[r]; folded {
+			origEnd = last + size
+		}
+	}
+	return origStart, origEnd
 }
 
 func applyDisjointEdits(normalizedContent string, edits []editReplacement, displayPath string) (string, error) {
@@ -345,9 +411,13 @@ func applyDisjointEdits(normalizedContent string, edits []editReplacement, displ
 		}
 	}
 
+	// Fuzzy matching only locates the edits: matches are found in a normalized view of the file and
+	// mapped back, and the replacements are spliced into normalizedContent itself. Lines the edits do
+	// not cover keep their typographic quotes, dashes, Unicode spaces and trailing whitespace.
 	base := normalizedContent
+	var offsets []int
 	if needFuzzy {
-		base = normalizeFuzzy(normalizedContent)
+		base, offsets = normalizeFuzzyWithMap(normalizedContent)
 	}
 
 	matches := make([]matched, 0, len(edits))
@@ -356,7 +426,10 @@ func applyDisjointEdits(normalizedContent string, edits []editReplacement, displ
 		if needFuzzy {
 			needle = normalizeFuzzy(ed.oldText)
 		}
-		idx := strings.Index(base, needle)
+		idx := -1
+		if needle != "" {
+			idx = strings.Index(base, needle)
+		}
 		if idx < 0 {
 			return "", fmt.Errorf("Could not find edits[%d] in %s. The oldText must match exactly including all whitespace and newlines.", i, displayPath)
 		}
@@ -364,10 +437,14 @@ func applyDisjointEdits(normalizedContent string, edits []editReplacement, displ
 		if occ > 1 {
 			return "", fmt.Errorf("Found %d occurrences of edits[%d] in %s. Each oldText must be unique. Please provide more context to make it unique.", occ, i, displayPath)
 		}
+		start, end := idx, idx+len(needle)
+		if needFuzzy {
+			start, end = fuzzySpanToOriginal(normalizedContent, offsets, start, end)
+		}
 		matches = append(matches, matched{
 			editIdx: i,
-			start:   idx,
-			end:     idx + len(needle),
+			start:   start,
+			end:     end,
 			newText: ed.newText,
 		})
 	}
@@ -380,15 +457,73 @@ func applyDisjointEdits(normalizedContent string, edits []editReplacement, displ
 		}
 	}
 
-	out := base
-	for i := len(matches) - 1; i >= 0; i-- {
-		m := matches[i]
-		out = out[:m.start] + m.newText + out[m.end:]
+	var out strings.Builder
+	out.Grow(len(normalizedContent))
+	cursor := 0
+	for _, m := range matches {
+		out.WriteString(normalizedContent[cursor:m.start])
+		out.WriteString(m.newText)
+		cursor = m.end
 	}
-	if out == base {
+	out.WriteString(normalizedContent[cursor:])
+	if out.String() == normalizedContent {
 		return "", fmt.Errorf("No changes made to %s. The replacements produced identical content.", displayPath)
 	}
-	return out, nil
+	return out.String(), nil
+}
+
+// WriteFileAtomic replaces the content of path through a temp file in the same directory followed
+// by a rename, so readers never see a half-written file and an interrupted write leaves the old
+// content in place. An existing file keeps its permission bits (defaultPerm applies to new files),
+// a symlink keeps pointing at its target, and a file that is not writable is refused like a direct
+// write would be. Where no temp file can be created next to the target (a read-only directory),
+// the content is written in place.
+func WriteFileAtomic(path string, data []byte, defaultPerm os.FileMode) error {
+	target := path
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		target = resolved
+	}
+	perm := defaultPerm
+	if st, err := os.Stat(target); err == nil {
+		if !st.Mode().IsRegular() {
+			return os.WriteFile(target, data, defaultPerm)
+		}
+		perm = st.Mode().Perm()
+		probe, err := os.OpenFile(target, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		_ = probe.Close()
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+".tmp-*")
+	if err != nil {
+		return os.WriteFile(target, data, perm)
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Chmod(tmpName, perm); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 // NewEditTool creates Pi's built-in "edit" tool.
@@ -421,6 +556,12 @@ func NewEditTool(defaultCwd string) agent.Tool {
 			"required": []any{"path", "edits"},
 		},
 		PrepareArguments: prepareEditArgs,
+		Subject: func(args map[string]any, _ agent.ToolCallOutcome) map[string]any {
+			if p, _ := args["path"].(string); strings.TrimSpace(p) != "" {
+				return map[string]any{"path": p}
+			}
+			return nil
+		},
 		Execute: func(ctx context.Context, _ string, params map[string]any, _ agent.ToolUpdateCallback, callCtx *agent.ToolCallContext) (agent.ToolResult, error) {
 			rawPath, _ := params["path"].(string)
 			rawEdits, _ := params["edits"].([]any)
@@ -445,7 +586,7 @@ func NewEditTool(defaultCwd string) agent.Tool {
 			if callCtx != nil && callCtx.Cwd != "" {
 				cwd = callCtx.Cwd
 			}
-			absPath := ResolvePath(rawPath, cwd)
+			absPath := ResolveExistingPath(rawPath, cwd)
 			return withFileLock(absPath, func() (agent.ToolResult, error) {
 				if ctx.Err() != nil {
 					return agent.ToolResult{}, errors.New("Operation aborted")
@@ -473,7 +614,7 @@ func NewEditTool(defaultCwd string) agent.Tool {
 				if useCRLF {
 					updated = strings.ReplaceAll(updated, "\n", "\r\n")
 				}
-				if err := os.WriteFile(absPath, []byte(bom+updated), 0o644); err != nil {
+				if err := WriteFileAtomic(absPath, []byte(bom+updated), 0o644); err != nil {
 					return agent.ToolResult{}, err
 				}
 				return agent.ToolResult{
@@ -517,7 +658,7 @@ func NewLsTool(defaultCwd string) agent.Tool {
 			if callCtx != nil && callCtx.Cwd != "" {
 				cwd = callCtx.Cwd
 			}
-			dirPath := ResolvePath(rawPath, cwd)
+			dirPath := ResolveExistingPath(rawPath, cwd)
 			info, err := os.Stat(dirPath)
 			if err != nil {
 				return agent.ToolResult{}, fmt.Errorf("Path not found: %s", dirPath)
@@ -597,7 +738,7 @@ func NewFindTool(defaultCwd string) agent.Tool {
 			if callCtx != nil && callCtx.Cwd != "" {
 				cwd = callCtx.Cwd
 			}
-			searchRoot := ResolvePath(rawDir, cwd)
+			searchRoot := ResolveExistingPath(rawDir, cwd)
 			if _, err := os.Stat(searchRoot); err != nil {
 				return agent.ToolResult{}, fmt.Errorf("Path not found: %s", searchRoot)
 			}
@@ -700,7 +841,7 @@ func NewGrepTool(defaultCwd string) agent.Tool {
 			if callCtx != nil && callCtx.Cwd != "" {
 				cwd = callCtx.Cwd
 			}
-			searchPath := ResolvePath(rawPath, cwd)
+			searchPath := ResolveExistingPath(rawPath, cwd)
 			st, err := os.Stat(searchPath)
 			if err != nil {
 				return agent.ToolResult{}, fmt.Errorf("Path not found: %s", searchPath)
@@ -911,16 +1052,28 @@ func DefaultCodingTools(cwd string) []agent.Tool {
 	}
 }
 
+// OrderedBuiltinTools returns all 8 built-in tools in canonical deterministic order,
+// ensuring identical tool declaration & <tools>/<rules> prompt ordering across runs
+// for 100% Prefix KV-Cache stability.
+func OrderedBuiltinTools(cwd string) []agent.Tool {
+	return []agent.Tool{
+		NewReadTool(cwd),
+		NewBashTool(cwd),
+		NewPowerShellTool(cwd),
+		NewEditTool(cwd),
+		NewWriteTool(cwd),
+		NewGrepTool(cwd),
+		NewFindTool(cwd),
+		NewLsTool(cwd),
+	}
+}
+
 // AllBuiltinTools returns all 8 built-in tools keyed by name.
 func AllBuiltinTools(cwd string) map[string]agent.Tool {
-	return map[string]agent.Tool{
-		"read":       NewReadTool(cwd),
-		"bash":       NewBashTool(cwd),
-		"powershell": NewPowerShellTool(cwd),
-		"edit":       NewEditTool(cwd),
-		"write":      NewWriteTool(cwd),
-		"grep":       NewGrepTool(cwd),
-		"find":       NewFindTool(cwd),
-		"ls":         NewLsTool(cwd),
+	list := OrderedBuiltinTools(cwd)
+	out := make(map[string]agent.Tool, len(list))
+	for _, t := range list {
+		out[t.Name] = t
 	}
+	return out
 }

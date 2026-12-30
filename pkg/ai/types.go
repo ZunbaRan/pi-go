@@ -701,8 +701,18 @@ type Compat struct {
 // BoolPtr returns a pointer to v.
 func BoolPtr(v bool) *bool { return &v }
 
-// Model describes a concrete chat model in the catalog.
+// ModelType distinguishes chat models from decision ("classifier") and image generation ("image") models (Pi 1.11.0).
+type ModelType string
+
+const (
+	ModelTypeChat       ModelType = "chat"
+	ModelTypeClassifier ModelType = "classifier"
+	ModelTypeImage      ModelType = "image"
+)
+
+// Model describes a concrete model (chat, classifier, or image) in the catalog.
 type Model struct {
+	Type             ModelType         `json:"type,omitempty"` // "" or "chat", "classifier", "image"
 	ID               string            `json:"id"`
 	Name             string            `json:"name"`
 	Label            string            `json:"label,omitempty"`
@@ -718,6 +728,16 @@ type Model struct {
 	MaxTokens        int               `json:"maxTokens"`
 	Headers          map[string]string `json:"headers,omitempty"`
 	Compat           *Compat           `json:"compat,omitempty"`
+}
+
+// EffectiveType returns m.Type, defaulting empty to ModelTypeChat.
+func (m Model) EffectiveType() ModelType {
+	switch m.Type {
+	case ModelTypeClassifier, ModelTypeImage:
+		return m.Type
+	default:
+		return ModelTypeChat
+	}
 }
 
 // SupportsImages reports whether m accepts image blocks.

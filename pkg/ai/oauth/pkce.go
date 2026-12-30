@@ -8,9 +8,12 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
+	"syscall"
+	"time"
 
 	"pi-go/pkg/ai"
 )
@@ -26,6 +29,12 @@ func RegisterRefreshers() {
 	})
 	ai.RegisterOAuthRefresher(OpenAICodexProviderID, func(ctx context.Context, cred ai.Credential) (ai.Credential, error) {
 		return RefreshOpenAICodexToken(ctx, cred, OpenAICodexOptions{})
+	})
+	ai.RegisterOAuthRefresher(GitHubCopilotProviderID, func(ctx context.Context, cred ai.Credential) (ai.Credential, error) {
+		return RefreshGitHubCopilotToken(ctx, cred, GitHubCopilotOptions{})
+	})
+	ai.RegisterOAuthRefresher(ClaudeSubscriptionProviderID, func(ctx context.Context, cred ai.Credential) (ai.Credential, error) {
+		return RefreshClaudeSubscriptionToken(ctx, cred, ClaudeSubscriptionOptions{})
 	})
 }
 
@@ -67,6 +76,25 @@ func (in Interaction) notifyProgress(msg string) {
 	if in.OnProgress != nil {
 		in.OnProgress(msg)
 	}
+}
+
+// notifyCallbackUnavailable tells the user why the browser will not return to pi by itself.
+func (in Interaction) notifyCallbackUnavailable(port int, err error) {
+	reason := "could not be opened"
+	if errors.Is(err, syscall.EADDRINUSE) {
+		reason = "is busy (another login or the Codex CLI may be using it)"
+	}
+	msg := fmt.Sprintf("Local callback port %d %s.", port, reason)
+	if in.PromptManualInput != nil {
+		msg += " After signing in, copy the final URL from your browser's address bar and paste it here."
+	}
+	in.notifyProgress(msg)
+}
+
+func newHTTPClient() *http.Client {
+	c := ai.NewHTTPClient()
+	c.Timeout = 30 * time.Second
+	return c
 }
 
 // GeneratePKCE generates an RFC 7636 S256 PKCE code_verifier and code_challenge.

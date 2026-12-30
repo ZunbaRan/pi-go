@@ -1,4 +1,4 @@
-(function (bridge, toolsJson, globalsJson, storeJson) {
+(function (bridge, toolsJson, globalsJson, storeJson, pendingJson) {
 	"use strict";
 
 	// Freeze every object reachable from the built-in globals, plus the intrinsics that are only
@@ -217,9 +217,44 @@
 	}
 	// A host with `api()` (pi-codemode's discovery) is pointed at it; it answers a namespace or a search alike.
 	const hasApi = parse(globalsJson).some((global) => global.name === "api");
+	const pendingPrefixes = pendingJson ? parse(pendingJson) : [];
 	const toolNames = allTools.map((tool) => tool.name);
 	const toolsHint = (prefix) => (property) =>
 		hasApi ? 'await api("' + prefix + property + '") shows the APIs it may mean.' : "ALL_TOOLS lists every tool.";
+
+	function matchesPendingPrefix(candidate) {
+		const c = comparable(candidate);
+		if (!c) return false;
+		return pendingPrefixes.some((ns) => {
+			const n = comparable(ns);
+			return n !== "" && (c === n || n.startsWith(c) || c.startsWith(n));
+		});
+	}
+
+	function pendingProxyOf(prefix) {
+		const label = "tools." + prefix;
+		const fn = () => {
+			throw new TypeErrorCtor(
+				label + " is a connecting namespace, not a tool: call one of its tools as " + label + ".<tool>(args).",
+			);
+		};
+		return new Proxy(fn, {
+			apply: fn,
+			get(object, property, receiver) {
+				if (typeof property !== "string" || property in Object.prototype || property === "then" || property === "toJSON") {
+					return Reflect.get(object, property, receiver);
+				}
+				const next = prefix + "__" + property;
+				// If a deeper pending namespace exists below next, return another namespace proxy;
+				// otherwise return a deferred tool caller that waits on the host for the namespace.
+				const cNext = comparable(next);
+				if (pendingPrefixes.some((ns) => comparable(ns) !== cNext && comparable(ns).startsWith(cNext))) {
+					return pendingProxyOf(next);
+				}
+				return caller("call", next);
+			},
+		});
+	}
 
 	// Models often write a namespace as a member: tools.a__b.c (or tools.a.b.c) calls tools.a__b__c. A namespace is a
 	// frozen function holding the tools below it, never listed in tools; calling it, as models also do, says what to call.
@@ -234,6 +269,20 @@
 			keys.push(key);
 			Object.defineProperty(members, key, { value: tools[name], enumerable: true });
 		}
+		if (keys.length === 0) {
+			if (matchesPendingPrefix(prefix)) {
+				const cPref = comparable(prefix);
+				// Exact or parent of a pending namespace -> namespace proxy; child tool under a pending namespace -> tool caller.
+				if (pendingPrefixes.some((ns) => comparable(ns) === cPref || comparable(ns).startsWith(cPref))) {
+					const pProxy = pendingProxyOf(prefix);
+					namespaces.set(prefix, pProxy);
+					return pProxy;
+				}
+				return caller("call", prefix);
+			}
+			namespaces.set(prefix, undefined);
+			return undefined;
+		}
 		const label = "tools." + prefix;
 		const called = () => {
 			throw new TypeErrorCtor(
@@ -241,17 +290,14 @@
 					(hasApi ? 'await api("' + prefix + '") shows them.' : "ALL_TOOLS lists every tool."),
 			);
 		};
-		const value =
-			keys.length === 0
-				? undefined
-				: guard(
-						Object.freeze(members),
-						label,
-						keys,
-						toolsHint(prefix + "__"),
-						(property) => namespaceOf(prefix + "__" + property),
-						called,
-					);
+		const value = guard(
+			Object.freeze(members),
+			label,
+			keys,
+			toolsHint(prefix + "__"),
+			(property) => namespaceOf(prefix + "__" + property),
+			called,
+		);
 		namespaces.set(prefix, value);
 		return value;
 	}

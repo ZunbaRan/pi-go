@@ -125,6 +125,7 @@ func runLoop(ctx context.Context, currentCtx *AgentContext, newMessages *[]ai.Me
 
 	var lastCompletedTurn *TurnContext
 	explicitContinuation := false
+	toolRounds := 0
 
 	var pendingMessages []ai.Message
 	if cfg.GetSteering != nil {
@@ -226,8 +227,12 @@ func runLoop(ctx context.Context, currentCtx *AgentContext, newMessages *[]ai.Me
 
 			toolCalls := assistantMsg.ToolCalls()
 			var toolResults []ai.Message
+			// Steering messages a tool batch drained to skip its remaining calls: they must reach
+			// the model on the next turn, so they are never dropped.
+			var drainedSteering []ai.Message
 			hasMoreToolCalls = false
 			if len(toolCalls) > 0 {
+				toolRounds++
 				var batch toolBatchResult
 				if assistantMsg.StopReason == ai.StopLength {
 					batch = failToolCallsFromTruncatedMessage(toolCalls, emit)
@@ -235,10 +240,30 @@ func runLoop(ctx context.Context, currentCtx *AgentContext, newMessages *[]ai.Me
 					batch = executeToolCalls(ctx, *currentCtx, assistantMsg, cfg, emit)
 				}
 				toolResults = batch.messages
+				drainedSteering = batch.steering
 				hasMoreToolCalls = !batch.terminate
 				for _, tr := range toolResults {
 					currentCtx.Messages = append(currentCtx.Messages, tr)
 					*newMessages = append(*newMessages, tr)
+				}
+				if cfg.MaxTurns > 0 && toolRounds >= cfg.MaxTurns {
+					turn := TurnContext{
+						Message:     assistantMsg,
+						ToolResults: toolResults,
+						Context:     *currentCtx,
+						NewMessages: *newMessages,
+					}
+					lastCompletedTurn = &turn
+					if cfg.FinishTurn != nil {
+						_ = cfg.FinishTurn(ctx, turn)
+					}
+					mCopy := assistantMsg.Clone()
+					emit(Event{Type: EventTurnEnd, Message: &mCopy, ToolResults: append([]ai.Message(nil), toolResults...)})
+					if cfg.OnMaxTurnsReached != nil {
+						cfg.OnMaxTurnsReached(toolRounds)
+					}
+					emit(Event{Type: EventAgentEnd, Messages: append([]ai.Message(nil), (*newMessages)...)})
+					return
 				}
 			}
 
@@ -257,12 +282,13 @@ func runLoop(ctx context.Context, currentCtx *AgentContext, newMessages *[]ai.Me
 			mCopy := assistantMsg.Clone()
 			emit(Event{Type: EventTurnEnd, Message: &mCopy, ToolResults: append([]ai.Message(nil), toolResults...)})
 
-			if decision == TurnActionEnd {
+			if decision == TurnActionEnd && len(drainedSteering) == 0 {
 				emit(Event{Type: EventAgentEnd, Messages: append([]ai.Message(nil), (*newMessages)...)})
 				return
 			}
 			explicitContinuation = decision == TurnActionContinue
-			if cfg.GetSteering != nil {
+			pendingMessages = drainedSteering
+			if len(pendingMessages) == 0 && cfg.GetSteering != nil {
 				pendingMessages = cfg.GetSteering()
 			}
 			if hasMoreToolCalls || len(pendingMessages) > 0 {
@@ -459,6 +485,24 @@ func streamAssistantResponse(ctx context.Context, currentCtx *AgentContext, cfg 
 type toolBatchResult struct {
 	messages  []ai.Message
 	terminate bool
+	// steering holds messages drained from GetSteering while skipping the rest of the batch.
+	steering []ai.Message
+}
+
+// skippedToolCallOutcome builds the result recorded for a tool call that was not executed.
+func skippedToolCallOutcome(tc ai.ContentBlock, output string) ToolCallOutcome {
+	if output == "" {
+		output = SkippedToolCallText
+	}
+	return ToolCallOutcome{
+		ToolCall: tc,
+		Result: ToolResult{
+			Content: []ai.ContentBlock{ai.TextBlock(output)},
+			Details: map[string]any{"skipped": true},
+			IsError: true,
+		},
+		IsError: true,
+	}
 }
 
 func failToolCallsFromTruncatedMessage(toolCalls []ai.ContentBlock, emit EmitFn) toolBatchResult {
@@ -530,12 +574,20 @@ func prepareToolCall(
 	tools []Tool,
 	beforeHook func(context.Context, BeforeToolCallContext) *BeforeToolCallResult,
 	parentToolCallID string,
+	notFoundMessage func(toolName string) string,
 ) preparedCall {
 	tool, ok := findTool(tools, tc.Name)
 	if !ok {
+		msg := ""
+		if notFoundMessage != nil {
+			msg = notFoundMessage(tc.Name)
+		}
+		if msg == "" {
+			msg = fmt.Sprintf("Tool %s not found", tc.Name)
+		}
 		return preparedCall{
 			immediate:  true,
-			immResult:  ErrorToolResult(fmt.Sprintf("Tool %s not found", tc.Name)),
+			immResult:  ErrorToolResult(msg),
 			immIsError: true,
 			toolCall:   tc,
 		}
@@ -627,7 +679,16 @@ func executePreparedTool(
 		}
 	}
 
-	res, err := prep.tool.Execute(ctx, prep.toolCall.ID, prep.args, wrappedUpdate, callCtx)
+	var res ToolResult
+	var err error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("tool %q panicked: %v", prep.toolCall.Name, r)
+			}
+		}()
+		res, err = prep.tool.Execute(ctx, prep.toolCall.ID, prep.args, wrappedUpdate, callCtx)
+	}()
 	dur := time.Since(started).Milliseconds()
 	mu.Lock()
 	accepting = false
@@ -654,15 +715,25 @@ func finalizeExecutedToolCall(
 	parentToolCallID string,
 ) ToolCallOutcome {
 	if afterHook != nil {
-		if ar := afterHook(ctx, AfterToolCallContext{
-			AssistantMessage: assistantMsg,
-			ToolCall:         prep.toolCall,
-			Args:             prep.args,
-			Result:           res,
-			IsError:          isError,
-			Context:          currentCtx,
-			ParentToolCallID: parentToolCallID,
-		}); ar != nil {
+		var ar *AfterToolCallResult
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					res = ErrorToolResult(fmt.Sprintf("afterToolCall hook for %q panicked: %v", prep.toolCall.Name, r))
+					isError = true
+				}
+			}()
+			ar = afterHook(ctx, AfterToolCallContext{
+				AssistantMessage: assistantMsg,
+				ToolCall:         prep.toolCall,
+				Args:             prep.args,
+				Result:           res,
+				IsError:          isError,
+				Context:          currentCtx,
+				ParentToolCallID: parentToolCallID,
+			})
+		}()
+		if ar != nil {
 			if ar.HasContent {
 				res.Content = ar.Content
 				if !ar.HasStructuredContent {
@@ -716,7 +787,7 @@ func RunNestedToolCall(
 			Args:             tc.Arguments,
 		})
 	}
-	prep := prepareToolCall(ctx, currentCtx, assistantMsg, tc, tools, cfg.BeforeToolCall, parentToolCallID)
+	prep := prepareToolCall(ctx, currentCtx, assistantMsg, tc, tools, cfg.BeforeToolCall, parentToolCallID, cfg.ToolNotFoundMessage)
 	if prep.immediate {
 		out := ToolCallOutcome{ToolCall: tc, Result: prep.immResult, IsError: prep.immIsError}
 		if emit != nil {
@@ -727,6 +798,9 @@ func RunNestedToolCall(
 	var callCtx *ToolCallContext
 	if cfg.MakeToolCallCtx != nil {
 		callCtx = cfg.MakeToolCallCtx(tc.ID, currentCtx, cfg.Model, cfg.Reasoning)
+		if callCtx != nil && callCtx.Caller == "" {
+			callCtx.Caller = "tools"
+		}
 	}
 	res, isErr, dur := executePreparedTool(ctx, prep, callCtx, func(partial ToolResult) {
 		if emit != nil {
@@ -758,15 +832,39 @@ func executeToolCallsSequential(
 ) toolBatchResult {
 	var finalized []ToolCallOutcome
 	var messages []ai.Message
+	var steering []ai.Message
 
 	for _, tc := range toolCalls {
+		// Decide whether this not-yet-started call is skipped: the rest of a batch interrupted by
+		// steering, a call the DeferToolCall hook defers, or the first call after steering arrived.
+		skip := len(steering) > 0
+		skipOutput := ""
+		if !skip && cfg.DeferToolCall != nil {
+			skip, skipOutput = cfg.DeferToolCall(ctx, tc)
+		}
+		if !skip && cfg.SkipRemainingToolsOnSteer && cfg.GetSteering != nil {
+			if queued := cfg.GetSteering(); len(queued) > 0 {
+				steering = append(steering, queued...)
+				skip = true
+			}
+		}
+
 		emit(Event{
 			Type:       EventToolExecutionStart,
 			ToolCallID: tc.ID,
 			ToolName:   tc.Name,
 			Args:       tc.Arguments,
 		})
-		prep := prepareToolCall(ctx, currentCtx, assistantMsg, tc, currentCtx.Tools, cfg.BeforeToolCall, "")
+		if skip {
+			out := skippedToolCallOutcome(tc, skipOutput)
+			emitToolExecutionEndWithDur(out, "", false, emit)
+			trMsg := createToolResultMessage(out, false)
+			emitToolResultMessage(trMsg, emit)
+			finalized = append(finalized, out)
+			messages = append(messages, trMsg)
+			continue
+		}
+		prep := prepareToolCall(ctx, currentCtx, assistantMsg, tc, currentCtx.Tools, cfg.BeforeToolCall, "", cfg.ToolNotFoundMessage)
 		var out ToolCallOutcome
 		hasDuration := false
 		if prep.immediate {
@@ -775,6 +873,9 @@ func executeToolCallsSequential(
 			var callCtx *ToolCallContext
 			if cfg.MakeToolCallCtx != nil {
 				callCtx = cfg.MakeToolCallCtx(tc.ID, currentCtx, cfg.Model, cfg.Reasoning)
+				if callCtx != nil && callCtx.Caller == "" {
+					callCtx.Caller = "model"
+				}
 			}
 			res, isErr, dur := executePreparedTool(ctx, prep, callCtx, func(partial ToolResult) {
 				p := partial
@@ -801,6 +902,7 @@ func executeToolCallsSequential(
 	return toolBatchResult{
 		messages:  messages,
 		terminate: shouldTerminateBatch(finalized),
+		steering:  steering,
 	}
 }
 
@@ -815,6 +917,7 @@ func executeToolCallsParallel(
 	type slot struct {
 		immediate bool
 		outcome   ToolCallOutcome
+		trMsg     *ai.Message
 		hasDur    bool
 		prep      preparedCall
 	}
@@ -834,7 +937,15 @@ func executeToolCallsParallel(
 			ToolName:   tc.Name,
 			Args:       tc.Arguments,
 		})
-		prep := prepareToolCall(ctx, currentCtx, assistantMsg, tc, currentCtx.Tools, cfg.BeforeToolCall, "")
+		if cfg.DeferToolCall != nil {
+			if skip, skipOutput := cfg.DeferToolCall(ctx, tc); skip {
+				out := skippedToolCallOutcome(tc, skipOutput)
+				emitToolExecutionEndWithDur(out, "", false, safeEmit)
+				slots = append(slots, slot{immediate: true, outcome: out})
+				continue
+			}
+		}
+		prep := prepareToolCall(ctx, currentCtx, assistantMsg, tc, currentCtx.Tools, cfg.BeforeToolCall, "", cfg.ToolNotFoundMessage)
 		if prep.immediate {
 			out := ToolCallOutcome{ToolCall: tc, Result: prep.immResult, IsError: prep.immIsError}
 			emitToolExecutionEndWithDur(out, "", false, safeEmit)
@@ -872,6 +983,9 @@ func executeToolCallsParallel(
 			var callCtx *ToolCallContext
 			if cfg.MakeToolCallCtx != nil {
 				callCtx = cfg.MakeToolCallCtx(prep.toolCall.ID, currentCtx, cfg.Model, cfg.Reasoning)
+				if callCtx != nil && callCtx.Caller == "" {
+					callCtx.Caller = "model"
+				}
 			}
 			res, isErr, dur := executePreparedTool(ctx, prep, callCtx, func(partial ToolResult) {
 				p := partial
@@ -885,7 +999,14 @@ func executeToolCallsParallel(
 			})
 			out := finalizeExecutedToolCall(ctx, currentCtx, assistantMsg, prep, res, isErr, dur, cfg.AfterToolCall, "")
 			emitToolExecutionEndWithDur(out, "", true, safeEmit)
+			trSnap := createToolResultMessage(out, true)
+			if cfg.OnToolCallSettled != nil {
+				emitMu.Lock()
+				cfg.OnToolCallSettled(trSnap)
+				emitMu.Unlock()
+			}
 			slots[idx].outcome = out
+			slots[idx].trMsg = &trSnap
 			slots[idx].hasDur = true
 		}(i)
 	}
@@ -895,7 +1016,12 @@ func executeToolCallsParallel(
 	messages := make([]ai.Message, 0, len(slots))
 	for i, s := range slots {
 		finalized[i] = s.outcome
-		trMsg := createToolResultMessage(s.outcome, s.hasDur)
+		var trMsg ai.Message
+		if s.trMsg != nil {
+			trMsg = *s.trMsg
+		} else {
+			trMsg = createToolResultMessage(s.outcome, s.hasDur)
+		}
 		emitToolResultMessage(trMsg, emit)
 		messages = append(messages, trMsg)
 	}

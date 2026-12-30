@@ -17,9 +17,8 @@ import (
 	"pi-go/pkg/agent"
 	"pi-go/pkg/ai"
 	"pi-go/pkg/ai/acp"
+	"pi-go/pkg/ai/builtins"
 	"pi-go/pkg/ai/deepseek"
-	"pi-go/pkg/ai/oauth"
-	"pi-go/pkg/ai/openai"
 	"pi-go/pkg/codemode"
 	"pi-go/pkg/compaction"
 	"pi-go/pkg/extensions"
@@ -364,18 +363,19 @@ type Options struct {
 	PromptPaths               []string
 	StreamFn                  ai.StreamFn
 	Registry                  *ai.Registry
+	SkipRemainingToolsOnSteer bool
+	MaxTurns                  int
 	Env                       map[string]string
 }
 
-// DefaultRegistry returns a fresh Registry with built-in drivers ("openai-completions",
-// "openai-responses", "openai-codex-responses", "antigravity-acp"), built-in providers
-// ("deepseek", "openai", "openai-codex", "antigravity"), and official OAuth token refreshers registered.
+// DefaultRegistry returns a fresh Registry with every built-in driver, provider and OAuth token
+// refresher registered: DeepSeek, OpenAI, Codex and Antigravity first, then the providers in
+// builtins.RegisterExtended.
 func DefaultRegistry() *ai.Registry {
-	oauth.RegisterRefreshers()
 	reg := ai.NewRegistry()
-	deepseek.Register(reg)
-	openai.RegisterAll(reg)
+	builtins.RegisterCore(reg)
 	acp.Register(reg)
+	builtins.RegisterExtended(reg)
 	return reg
 }
 
@@ -429,6 +429,11 @@ type SessionRuntime struct {
 	shutdownHandler      func()
 	turnCounter          int
 	promptPreflightCount int
+
+	authEnv                   map[string]string
+	earlyPersistedToolResults map[string]bool
+	thresholdCompactFails     int
+	pendingNamespaces         map[string]<-chan error
 
 	isRunning      bool
 	isCompacting   bool
@@ -503,16 +508,24 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		}
 	}
 
-	env := make(map[string]string)
-	envAuthDiags := loadAuthJSONIntoEnv(agentDir, reg, env)
+	authEnv := make(map[string]string)
+	envAuthDiags := loadAuthJSONIntoEnv(agentDir, reg, authEnv)
 	if !authLoadFailed {
 		loadDiags = append(loadDiags, envAuthDiags...)
 	}
+	toolEnv := make(map[string]string, len(opts.Env)+1)
 	for k, v := range opts.Env {
-		env[k] = v
+		toolEnv[k] = v
 	}
-	if env["PI_ACP_CWD"] == "" && cwd != "" {
-		env["PI_ACP_CWD"] = cwd
+	if toolEnv["PI_ACP_CWD"] == "" && cwd != "" {
+		toolEnv["PI_ACP_CWD"] = cwd
+	}
+	mergedInitEnv := make(map[string]string, len(authEnv)+len(toolEnv))
+	for k, v := range authEnv {
+		mergedInitEnv[k] = v
+	}
+	for k, v := range toolEnv {
+		mergedInitEnv[k] = v
 	}
 
 	userSettings, settingsDiags := LoadUserSettings(agentDir, cwd)
@@ -563,23 +576,26 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 	}
 
 	rt := &SessionRuntime{
-		opts:                 opts,
-		cwd:                  cwd,
-		agentDir:             agentDir,
-		registry:             reg,
-		sessionMgr:           sessMgr,
-		compactionSettings:   compSettings,
-		retrySettings:        retSettings,
-		autoResizeImages:     autoResize,
-		codemodeMode:         cmMode,
-		codemodeInlineBudget: cmBudget,
-		diagnostics:          loadDiags,
-		toolSources:          make(map[string]skills.SourceInfo),
-		activeToolNames:      make(map[string]bool),
-		activatedOnReg:       make(map[string]bool),
-		subscribers:          make(map[int]func(SessionEvent)),
+		opts:                      opts,
+		cwd:                       cwd,
+		agentDir:                  agentDir,
+		registry:                  reg,
+		sessionMgr:                sessMgr,
+		compactionSettings:        compSettings,
+		retrySettings:             retSettings,
+		autoResizeImages:          autoResize,
+		codemodeMode:              cmMode,
+		codemodeInlineBudget:      cmBudget,
+		diagnostics:               loadDiags,
+		toolSources:               make(map[string]skills.SourceInfo),
+		activeToolNames:           make(map[string]bool),
+		activatedOnReg:            make(map[string]bool),
+		authEnv:                   authEnv,
+		earlyPersistedToolResults: make(map[string]bool),
+		pendingNamespaces:         make(map[string]<-chan error),
+		subscribers:               make(map[int]func(SessionEvent)),
 	}
-	rt.opts.Env = env
+	rt.opts.Env = toolEnv
 
 	disabledBuiltins := slices.Clone(opts.DisabledBuiltinExtensions)
 	if opts.NoMCP && !slices.Contains(disabledBuiltins, BuiltinMCPName) {
@@ -650,15 +666,20 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		}
 	}
 
-	beforeToolHook := func(_ context.Context, bctx agent.BeforeToolCallContext) *agent.BeforeToolCallResult {
+	beforeToolHook := func(hookCtx context.Context, bctx agent.BeforeToolCallContext) *agent.BeforeToolCallResult {
 		if rt.extRunner == nil {
 			return nil
 		}
-		res, err := rt.extRunner.EmitToolCall(extensions.ToolCallEvent{
+		// The hook runs under the tool call's context, so an abort is not held up by a tool_call
+		// handler that is still waiting (on a confirmation dialog, for example).
+		res, err := rt.extRunner.EmitToolCallContext(hookCtx, extensions.ToolCallEvent{
 			ToolCallID: bctx.ToolCall.ID,
 			ToolName:   bctx.ToolCall.Name,
 			Input:      bctx.Args,
 		})
+		if err != nil && hookCtx != nil && hookCtx.Err() != nil {
+			return &agent.BeforeToolCallResult{Block: true, Reason: "Operation aborted"}
+		}
 		if err != nil {
 			return &agent.BeforeToolCallResult{Block: true, Reason: err.Error()}
 		}
@@ -733,16 +754,44 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		FollowUpMode:    userSettings.FollowUpMode,
 		StreamFn:        streamFn,
 		SessionID:       sessMgr.SessionID(),
-		Env:             env,
-		MaxRetries:      0, // Handled at SessionRuntime level with auto_retry_start/end events
+		Env:             mergedInitEnv,
+		MaxRetries:      -1, // Handled at SessionRuntime level with auto_retry_start/end events
+		MaxTurns:        opts.MaxTurns,
+		OnToolCallSettled: func(trMsg ai.Message) {
+			if trMsg.ToolCallID == "" {
+				return
+			}
+			// Persist finished tool results immediately so a crash mid-batch preserves completed sibling work.
+			if _, appendErr := rt.sessionMgr.AppendMessage(trMsg); appendErr == nil {
+				rt.mu.Lock()
+				rt.earlyPersistedToolResults[trMsg.ToolCallID] = true
+				rt.mu.Unlock()
+			}
+		},
 		TransformContext: func(_ context.Context, messages []ai.Message) []ai.Message {
 			if rt.extRunner == nil {
 				return messages
 			}
 			return rt.extRunner.EmitContext(messages)
 		},
-		BeforeToolCall: beforeToolHook,
-		AfterToolCall:  afterToolHook,
+		BeforeToolCall:            beforeToolHook,
+		AfterToolCall:             afterToolHook,
+		SkipRemainingToolsOnSteer: opts.SkipRemainingToolsOnSteer,
+		ToolNotFoundMessage: func(toolName string) string {
+			// Pi 1.11.0: while codemode is active, a direct call of a tool only scripts reach (an MCP
+			// tool behind code mode, a codemode or deferred tool that is not loaded) says how to reach it.
+			rt.mu.Lock()
+			defer rt.mu.Unlock()
+			if !rt.activeToolNames[codemode.ToolName] {
+				return ""
+			}
+			for _, tl := range rt.callableToolsLocked() {
+				if tl.Name == toolName {
+					return fmt.Sprintf("Tool %s is not available as a direct tool call: call it from a codemode script, as await tools.%s(args)", toolName, codemode.ToIdentifier(toolName))
+				}
+			}
+			return ""
+		},
 		FinishTurn: func(_ context.Context, turn agent.TurnContext) agent.TurnAction {
 			rt.flushPendingCustomMessages()
 			if rt.extRunner == nil {
@@ -775,10 +824,7 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 		},
 		GetAPIKey: func(_ context.Context, provider string) string {
 			rt.mu.Lock()
-			curEnv := make(map[string]string, len(rt.opts.Env))
-			for k, v := range rt.opts.Env {
-				curEnv[k] = v
-			}
+			curEnv := rt.snapshotAuthEnvLocked()
 			explicit := rt.opts.APIKey
 			rt.mu.Unlock()
 			if curModel := rt.agent.Model(); curModel.API == ai.VirtualModelAPI && curModel.Provider == provider {
@@ -791,11 +837,13 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 			callable := rt.callableToolsLocked()
 			sessID := rt.sessionMgr.SessionID()
 			sessFile := rt.sessionMgr.SessionFile()
+			toolEnv := rt.snapshotToolEnvLocked()
 			rt.mu.Unlock()
 
+			var nestedSeq atomic.Uint64
 			var execNested agent.ExecuteNestedToolFn
 			execNested = func(nCtx context.Context, name string, args map[string]any) (agent.ToolCallOutcome, error) {
-				callID := fmt.Sprintf("%s/nested_%d", parentCallID, time.Now().UnixNano()%1_000_000)
+				callID := fmt.Sprintf("%s/%d", parentCallID, nestedSeq.Add(1))
 				tc := ai.ToolCallBlock(callID, name, args)
 				nestedCfg := agent.LoopConfig{
 					BeforeToolCall: beforeToolHook,
@@ -803,10 +851,12 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 					MakeToolCallCtx: func(id string, _ agent.AgentContext, _ ai.Model, _ ai.ThinkingLevel) *agent.ToolCallContext {
 						return &agent.ToolCallContext{
 							Cwd:         rt.cwd,
+							Env:         rt.snapshotToolEnv(),
 							Model:       curModel,
 							Thinking:    curThinking,
 							SessionID:   sessID,
 							SessionFile: sessFile,
+							Caller:      "tools",
 							Tools:       callable,
 							ExecuteTool: execNested,
 						}
@@ -830,11 +880,12 @@ func New(ctx context.Context, opts Options) (*SessionRuntime, error) {
 
 			return &agent.ToolCallContext{
 				Cwd:         rt.cwd,
-				Env:         rt.opts.Env,
+				Env:         toolEnv,
 				Model:       curModel,
 				Thinking:    curThinking,
 				SessionID:   sessID,
 				SessionFile: sessFile,
+				Caller:      "model",
 				Tools:       callable,
 				ExecuteTool: execNested,
 			}
@@ -1195,9 +1246,9 @@ func (rt *SessionRuntime) assembleToolsLocked() {
 		}
 	}
 
-	// 1. Built-in coding tools
+	// 1. Built-in coding tools (in canonical deterministic order for KV-Cache prefix stability)
 	if !opts.NoTools && !opts.NoBuiltinTools {
-		allBuiltins := tools.AllBuiltinTools(rt.cwd)
+		allBuiltins := tools.OrderedBuiltinTools(rt.cwd)
 		defaultActive := map[string]bool{"read": true, "bash": true, "edit": true, "write": true}
 		for _, bt := range allBuiltins {
 			if bt.Name == "read" {
@@ -1463,6 +1514,36 @@ func (rt *SessionRuntime) onAgentEvent(ev agent.Event) {
 		}
 	}
 
+	// Persist completed messages to JSONL SessionManager BEFORE emitting UI/extension events.
+	if ev.Type == agent.EventMessageEnd && ev.Message != nil {
+		msg := *ev.Message
+		alreadySaved := false
+		if msg.Role == ai.RoleToolResult && msg.ToolCallID != "" {
+			rt.mu.Lock()
+			if rt.earlyPersistedToolResults[msg.ToolCallID] {
+				delete(rt.earlyPersistedToolResults, msg.ToolCallID)
+				alreadySaved = true
+			}
+			rt.mu.Unlock()
+		}
+		if !alreadySaved {
+			switch msg.Role {
+			case ai.RoleSystem, ai.RoleUser, ai.RoleAssistant, ai.RoleToolResult:
+				_, _ = rt.sessionMgr.AppendMessage(msg)
+			case ai.RoleCustom:
+				disp := true
+				if msg.Display != nil {
+					disp = *msg.Display
+				}
+				var content any = msg.RawText
+				if msg.ContentIsBlocks {
+					content = msg.Content
+				}
+				_, _ = rt.sessionMgr.AppendCustomMessageEntry(msg.CustomType, content, disp, msg.Details)
+			}
+		}
+	}
+
 	evCopy := ev
 	rt.emit(SessionEvent{
 		Type:       string(ev.Type),
@@ -1523,25 +1604,6 @@ func (rt *SessionRuntime) onAgentEvent(ev agent.Event) {
 			})
 		case agent.EventAgentEnd:
 			rt.extRunner.EmitAgentEnd(extensions.AgentEndEvent{Messages: ev.Messages})
-		}
-	}
-
-	// Persist completed messages to JSONL SessionManager
-	if ev.Type == agent.EventMessageEnd && ev.Message != nil {
-		msg := *ev.Message
-		switch msg.Role {
-		case ai.RoleSystem, ai.RoleUser, ai.RoleAssistant, ai.RoleToolResult:
-			_, _ = rt.sessionMgr.AppendMessage(msg)
-		case ai.RoleCustom:
-			disp := true
-			if msg.Display != nil {
-				disp = *msg.Display
-			}
-			var content any = msg.RawText
-			if msg.ContentIsBlocks {
-				content = msg.Content
-			}
-			_, _ = rt.sessionMgr.AppendCustomMessageEntry(msg.CustomType, content, disp, msg.Details)
 		}
 	}
 }
@@ -1689,6 +1751,22 @@ func (rt *SessionRuntime) Prompt(ctx context.Context, text string, opts PromptOp
 		rt.promptPreflightCount--
 	}
 	if rt.isCompacting {
+		behavior := opts.StreamingBehavior
+		if behavior == "steer" || behavior == "followUp" {
+			rt.mu.Unlock()
+			if behavior == "steer" {
+				rt.queueSteerExpanded(curText, curImages)
+				if opts.OnPreflight != nil {
+					opts.OnPreflight(DispositionQueuedSteer)
+				}
+				return DispositionQueuedSteer, nil
+			}
+			rt.queueFollowUpExpanded(curText, curImages)
+			if opts.OnPreflight != nil {
+				opts.OnPreflight(DispositionQueuedFollowUp)
+			}
+			return DispositionQueuedFollowUp, nil
+		}
 		rt.mu.Unlock()
 		return "", errors.New("Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.")
 	}
@@ -1732,11 +1810,38 @@ func (rt *SessionRuntime) Prompt(ctx context.Context, text string, opts PromptOp
 	}
 
 	userMsg := makeUserMessage(curText, curImages)
-	err := rt.executeClaimedRun(outerCtx, cancelOuter, settledCh, curText, curImages, userMsg)
+	err := rt.executeClaimedRun(outerCtx, cancelOuter, settledCh, curText, curImages, &userMsg)
 	return DispositionStarted, err
 }
 
-func (rt *SessionRuntime) executeClaimedRun(outerCtx context.Context, cancelOuter context.CancelFunc, settledCh chan struct{}, rawPrompt string, images []ai.ContentBlock, triggerMsg ai.Message) error {
+// Continue resumes an interrupted session branch whose tail ends with a RoleUser
+// or RoleToolResult message without appending a duplicate user prompt.
+func (rt *SessionRuntime) Continue(ctx context.Context, onPreflight func()) error {
+	rt.mu.Lock()
+	if rt.isRunning || rt.isCompacting {
+		rt.mu.Unlock()
+		return errors.New("agent is already running")
+	}
+	model := rt.agent.Model()
+	if model.ID == "" {
+		rt.mu.Unlock()
+		return errors.New("no model selected")
+	}
+	outerCtx, cancelOuter := context.WithCancel(ctx)
+	settledCh := make(chan struct{})
+	rt.isRunning = true
+	rt.abortRequested.Store(false)
+	rt.cancelOuterRun = cancelOuter
+	rt.settledCh = settledCh
+	rt.mu.Unlock()
+
+	if onPreflight != nil {
+		onPreflight()
+	}
+	return rt.executeClaimedRun(outerCtx, cancelOuter, settledCh, "", nil, nil)
+}
+
+func (rt *SessionRuntime) executeClaimedRun(outerCtx context.Context, cancelOuter context.CancelFunc, settledCh chan struct{}, rawPrompt string, images []ai.ContentBlock, triggerMsg *ai.Message) error {
 	aborted := false
 	defer func() {
 		cancelOuter()
@@ -1776,17 +1881,33 @@ func (rt *SessionRuntime) executeClaimedRun(outerCtx context.Context, cancelOute
 	existingMsgs := rt.agent.Messages()
 	if !hasSystemMessage(existingMsgs) {
 		sysMsg := CreateStructuredSystemMessage(effectivePO, nil)
-		prompts = append(prompts, sysMsg)
-	} else if sysDelta := buildSystemDeltaIfChanged(existingMsgs, effectivePO); sysDelta != nil {
-		prompts = append(prompts, *sysDelta)
+		if triggerMsg == nil {
+			if _, sErr := rt.sessionMgr.AppendMessage(sysMsg); sErr == nil {
+				prepended := make([]ai.Message, 0, len(existingMsgs)+1)
+				prepended = append(prepended, sysMsg)
+				prepended = append(prepended, existingMsgs...)
+				rt.agent.ReplaceMessages(prepended)
+				existingMsgs = prepended
+			}
+		} else {
+			prompts = append(prompts, sysMsg)
+		}
+	} else if triggerMsg != nil {
+		if sysDelta := buildSystemDeltaIfChanged(existingMsgs, effectivePO); sysDelta != nil {
+			prompts = append(prompts, *sysDelta)
+		}
 	}
-	prompts = append(prompts, nextTurnMsgs...)
-	for _, cm := range injectedCustom {
-		prompts = append(prompts, customMessageToAIMessage(cm))
+	var err error
+	if triggerMsg != nil {
+		prompts = append(prompts, nextTurnMsgs...)
+		for _, cm := range injectedCustom {
+			prompts = append(prompts, customMessageToAIMessage(cm))
+		}
+		prompts = append(prompts, *triggerMsg)
+		_, err = rt.agent.Prompt(outerCtx, prompts...)
+	} else {
+		_, err = rt.agent.Continue(outerCtx)
 	}
-	prompts = append(prompts, triggerMsg)
-
-	_, err := rt.agent.Prompt(outerCtx, prompts...)
 	if err != nil {
 		if outerCtx.Err() != nil || rt.abortRequested.Load() {
 			aborted = true
@@ -1923,13 +2044,22 @@ func (rt *SessionRuntime) executeClaimedRun(outerCtx context.Context, cancelOute
 			}
 		}
 
-		// 5. Post-turn threshold auto-compaction check
+		// 5. Post-turn threshold auto-compaction check (with 2-strike failure breaker)
 		if lastAsst.StopReason != ai.StopError && compCfg.Enabled {
-			proj := rt.sessionMgr.BuildProjection()
-			branch := rt.sessionMgr.GetBranch("")
-			est := compaction.EstimateProjectedContextTokens(proj, branch)
-			if compaction.ShouldCompact(est.Tokens, curModel.ContextWindow, compCfg) {
-				_, _ = rt.runCompactionInternal(outerCtx, "threshold", "", false)
+			rt.mu.Lock()
+			compFails := rt.thresholdCompactFails
+			rt.mu.Unlock()
+			if compFails < 2 {
+				proj := rt.sessionMgr.BuildProjection()
+				branch := rt.sessionMgr.GetBranch("")
+				est := compaction.EstimateProjectedContextTokens(proj, branch)
+				if compaction.ShouldCompact(est.Tokens, curModel.ContextWindow, compCfg) {
+					if _, cErr := rt.runCompactionInternal(outerCtx, "threshold", "", false); cErr != nil {
+						rt.mu.Lock()
+						rt.thresholdCompactFails++
+						rt.mu.Unlock()
+					}
+				}
 			}
 		}
 		break
@@ -2092,10 +2222,7 @@ func (rt *SessionRuntime) runCompactionInternal(ctx context.Context, reason, cus
 	settings := rt.compactionSettings
 	curModel := rt.agent.Model()
 	curThinking := rt.agent.ThinkingLevel()
-	envCopy := make(map[string]string, len(rt.opts.Env))
-	for k, v := range rt.opts.Env {
-		envCopy[k] = v
-	}
+	envCopy := rt.snapshotAuthEnvLocked()
 	explicitKey := rt.opts.APIKey
 	rt.mu.Unlock()
 
@@ -2185,19 +2312,35 @@ func (rt *SessionRuntime) runCompactionInternal(ctx context.Context, reason, cus
 	}
 
 	entry, err := rt.sessionMgr.AppendCompaction(res.Summary, res.FirstKeptEntryID, res.TokensBefore, res.Details, fromExt, res.Usage)
-	if err == nil {
-		eCopy := entry
-		rt.emit(SessionEvent{Type: string(EventEntryAppended), Entry: &eCopy})
-		if rt.extRunner != nil {
-			rt.extRunner.EmitSessionCompact(extensions.SessionCompactEvent{
-				CompactionEntry: entry,
-				FromExtension:   fromExt,
-			})
-		}
+	if err != nil {
+		// The compaction was not recorded, so the session still holds the uncompacted branch: keep
+		// the live messages as they are instead of replacing them with a projection that lacks the
+		// summary, and report the failure.
+		err = fmt.Errorf("failed to save compaction: %w", err)
+		rt.emit(SessionEvent{
+			Type:         string(EventCompactionEnd),
+			Reason:       reason,
+			Aborted:      false,
+			WillRetry:    false,
+			ErrorMessage: err.Error(),
+		})
+		return nil, err
+	}
+	eCopy := entry
+	rt.emit(SessionEvent{Type: string(EventEntryAppended), Entry: &eCopy})
+	if rt.extRunner != nil {
+		rt.extRunner.EmitSessionCompact(extensions.SessionCompactEvent{
+			CompactionEntry: entry,
+			FromExtension:   fromExt,
+		})
 	}
 	proj := rt.sessionMgr.BuildProjection()
 	res.EstimatedTokensAfter = compaction.EstimateProjectedContextTokens(proj, rt.sessionMgr.GetBranch("")).Tokens
 	rt.agent.ReplaceMessages(proj.Messages)
+
+	rt.mu.Lock()
+	rt.thresholdCompactFails = 0
+	rt.mu.Unlock()
 
 	rt.emit(SessionEvent{
 		Type:             string(EventCompactionEnd),
@@ -2705,6 +2848,98 @@ func (rt *SessionRuntime) GetForkMessages() []ForkMessage {
 		}
 	}
 	return out
+}
+
+func (rt *SessionRuntime) snapshotToolEnvLocked() map[string]string {
+	if len(rt.opts.Env) == 0 {
+		return nil
+	}
+	cp := make(map[string]string, len(rt.opts.Env))
+	for k, v := range rt.opts.Env {
+		cp[k] = v
+	}
+	return cp
+}
+
+func (rt *SessionRuntime) snapshotToolEnv() map[string]string {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.snapshotToolEnvLocked()
+}
+
+func (rt *SessionRuntime) snapshotAuthEnvLocked() map[string]string {
+	cp := make(map[string]string, len(rt.authEnv)+len(rt.opts.Env))
+	for k, v := range rt.authEnv {
+		cp[k] = v
+	}
+	for k, v := range rt.opts.Env {
+		cp[k] = v
+	}
+	return cp
+}
+
+func (rt *SessionRuntime) snapshotAuthEnv() map[string]string {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.snapshotAuthEnvLocked()
+}
+
+// RegisterPendingNamespace declares a tool namespace (e.g. "mcp__docs") whose tools are still
+// arriving asynchronously. Once ready closes or sends an error, the namespace is settled.
+func (rt *SessionRuntime) RegisterPendingNamespace(namespace string, ready <-chan error) {
+	namespace = strings.TrimSpace(namespace)
+	if namespace == "" || ready == nil {
+		return
+	}
+	rt.mu.Lock()
+	if rt.pendingNamespaces == nil {
+		rt.pendingNamespaces = make(map[string]<-chan error)
+	}
+	rt.pendingNamespaces[namespace] = ready
+	rt.mu.Unlock()
+}
+
+// ClearPendingNamespace removes namespace from the pending-namespace map.
+func (rt *SessionRuntime) ClearPendingNamespace(namespace string) {
+	rt.mu.Lock()
+	delete(rt.pendingNamespaces, strings.TrimSpace(namespace))
+	rt.mu.Unlock()
+}
+
+// PendingNamespaces returns the sorted list of currently connecting tool namespaces.
+func (rt *SessionRuntime) PendingNamespaces() []string {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if len(rt.pendingNamespaces) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(rt.pendingNamespaces))
+	for ns := range rt.pendingNamespaces {
+		out = append(out, ns)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// WaitPendingNamespace waits until namespace finishes connecting (or ctx expires) and returns
+// the runtime's updated callable tools.
+func (rt *SessionRuntime) WaitPendingNamespace(ctx context.Context, namespace string) ([]agent.Tool, error) {
+	rt.mu.Lock()
+	ch := rt.pendingNamespaces[strings.TrimSpace(namespace)]
+	rt.mu.Unlock()
+	if ch != nil {
+		select {
+		case err, ok := <-ch:
+			if ok && err != nil {
+				return nil, err
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.callableToolsLocked(), nil
 }
 
 // SetEnv updates a runtime environment variable (e.g. refreshed API key).

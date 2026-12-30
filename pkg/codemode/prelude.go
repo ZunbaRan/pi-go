@@ -20,6 +20,9 @@ var quickjsWasmBytes []byte
 const (
 	OptionsPrefix           = "// @options:"
 	MaxTimeoutMs            = 2_147_483_647
+	// DefaultTimeoutMs is the safety wall-clock limit of a script that sets no `timeout_ms` option,
+	// so a script stuck on a promise that never settles cannot hold the turn open forever.
+	DefaultTimeoutMs        = 120_000
 	DefaultMemoryLimitBytes = 256 * 1024 * 1024 // 256 MiB
 	MaxQuickJSStackSize     = 512 * 1024        // 512 KiB
 	DefaultMaxOutputTokens  = 10_000

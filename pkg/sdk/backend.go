@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -36,14 +38,15 @@ const (
 type EventKind string
 
 const (
-	TextDelta  EventKind = "text_delta"
-	ThinkDelta EventKind = "think_delta"
-	ToolStart  EventKind = "tool_start"
-	ToolEnd    EventKind = "tool_end"
-	TurnDone   EventKind = "turn_done"
-	Error      EventKind = "error"
-	Retrying   EventKind = "retrying"
-	StatusChg  EventKind = "status"
+	TextDelta       EventKind = "text_delta"
+	ThinkDelta      EventKind = "think_delta"
+	ToolStart       EventKind = "tool_start"
+	ToolEnd         EventKind = "tool_end"
+	QueuedTurnStart EventKind = "queued_turn_start"
+	TurnDone        EventKind = "turn_done"
+	Error           EventKind = "error"
+	Retrying        EventKind = "retrying"
+	StatusChg       EventKind = "status"
 )
 
 // Event represents a high-level streaming update for UI/host consumers.
@@ -54,6 +57,7 @@ type Event struct {
 	ToolID  string
 	Args    string
 	Result  string
+	Details any
 	IsError bool
 	Aborted bool
 	Status  Status
@@ -93,8 +97,10 @@ type Config struct {
 	Registry           *ai.Registry
 	BeforeStart        func() error
 	// TrimToolPrefix optionally strips a namespace prefix (e.g. "mcp__lite__") on ToolStart/ToolEnd events.
-	TrimToolPrefix string
-	Logf           func(format string, args ...any)
+	TrimToolPrefix            string
+	SkipRemainingToolsOnSteer bool
+	MaxTurns                  int
+	Logf                      func(format string, args ...any)
 }
 
 // Backend runs pi-go completely in-process behind a thread-safe channel/method API.
@@ -106,6 +112,7 @@ type Backend struct {
 	unsub        func()
 	status       Status
 	busy         bool
+	turnDepth    int
 	closed       bool
 	eventsClosed bool
 	events       chan Event
@@ -140,7 +147,8 @@ func (b *Backend) startLocked(ctx context.Context) error {
 	b.setStatusLocked(Starting)
 
 	var extraMCP []mcp.ServerEntry
-	for name, srv := range b.cfg.InMemoryMCPServers {
+	for _, name := range slices.Sorted(maps.Keys(b.cfg.InMemoryMCPServers)) {
+		srv := b.cfg.InMemoryMCPServers[name]
 		if srv == nil {
 			continue
 		}
@@ -186,8 +194,10 @@ func (b *Backend) startLocked(ctx context.Context) error {
 		CodemodeMode:         b.cfg.CodemodeMode,
 		CodemodeInlineBudget: b.cfg.CodemodeInlineBudget,
 		StreamFn:             b.cfg.StreamFn,
-		Registry:            b.cfg.Registry,
-		Env:                 envCopy,
+		Registry:                  b.cfg.Registry,
+		SkipRemainingToolsOnSteer: b.cfg.SkipRemainingToolsOnSteer,
+		MaxTurns:                  b.cfg.MaxTurns,
+		Env:                       envCopy,
 	}
 
 	rt, err := runtime.New(ctx, rtOpts)
@@ -241,10 +251,26 @@ func (b *Backend) handleSessionEvent(sev runtime.SessionEvent) {
 		case agent.EventAgentStart:
 			b.mu.Lock()
 			b.busy = true
+			b.turnDepth = 0
 			if !b.closed {
 				b.setStatusLocked(Busy)
 			}
 			b.mu.Unlock()
+
+		case agent.EventTurnStart:
+			b.mu.Lock()
+			b.turnDepth++
+			b.mu.Unlock()
+
+		case agent.EventMessageStart:
+			if ev.Message != nil && ev.Message.Role == ai.RoleUser {
+				b.mu.Lock()
+				depth := b.turnDepth
+				b.mu.Unlock()
+				if depth >= 1 {
+					b.emit(Event{Kind: QueuedTurnStart, Text: ev.Message.TextContent()})
+				}
+			}
 
 		case agent.EventMessageUpdate:
 			if ev.AssistantMessageEvent != nil && ev.AssistantMessageEvent.Delta != "" {
@@ -280,6 +306,7 @@ func (b *Backend) handleSessionEvent(sev runtime.SessionEvent) {
 				toolName = strings.TrimPrefix(toolName, b.cfg.TrimToolPrefix)
 			}
 			resText := ""
+			var resDetails any
 			if ev.Result != nil {
 				var sb strings.Builder
 				for _, c := range ev.Result.Content {
@@ -288,12 +315,14 @@ func (b *Backend) handleSessionEvent(sev runtime.SessionEvent) {
 					}
 				}
 				resText = clipStr(sb.String(), 4000)
+				resDetails = ev.Result.Details
 			}
 			b.emit(Event{
 				Kind:    ToolEnd,
 				Tool:    toolName,
 				ToolID:  ev.ToolCallID,
 				Result:  resText,
+				Details: resDetails,
 				IsError: ev.IsError,
 			})
 		}
@@ -310,6 +339,7 @@ func (b *Backend) handleSessionEvent(sev runtime.SessionEvent) {
 	case runtime.EventAgentSettled:
 		b.mu.Lock()
 		b.busy = false
+		b.turnDepth = 0
 		if !b.closed {
 			b.setStatusLocked(Ready)
 		}
@@ -347,6 +377,29 @@ func (b *Backend) Prompt(text string) error {
 			OnPreflight: func(_ runtime.PromptDisposition) {
 				preflightCh <- nil
 			},
+		})
+		select {
+		case preflightCh <- err:
+		default:
+		}
+	}()
+	return <-preflightCh
+}
+
+// Continue resumes an interrupted session branch whose tail ends with a RoleUser
+// or RoleToolResult message without appending a duplicate user prompt.
+func (b *Backend) Continue() error {
+	b.mu.Lock()
+	rt := b.rt
+	st := b.status
+	b.mu.Unlock()
+	if st == Offline || rt == nil {
+		return errors.New("agent is offline")
+	}
+	preflightCh := make(chan error, 1)
+	go func() {
+		err := rt.Continue(context.Background(), func() {
+			preflightCh <- nil
 		})
 		select {
 		case preflightCh <- err:

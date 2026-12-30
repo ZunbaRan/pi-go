@@ -95,7 +95,7 @@ func resolveOpenAICodexOptions(opts OpenAICodexOptions) OpenAICodexOptions {
 		opts.DeviceTimeoutSecs = OpenAICodexDeviceTimeoutSeconds
 	}
 	if opts.HTTPClient == nil {
-		opts.HTTPClient = &http.Client{Timeout: 30 * time.Second}
+		opts.HTTPClient = newHTTPClient()
 	}
 	return opts
 }
@@ -189,15 +189,20 @@ func LoginOpenAICodexBrowser(ctx context.Context, interaction Interaction, opts 
 		mux := http.NewServeMux()
 		mux.HandleFunc(DefaultCallbackPath, func(w http.ResponseWriter, r *http.Request) {
 			q := r.URL.Query()
+			// Check state before anything else: any local page can request this URL, and only
+			// the real authorization server knows the state, so nothing else may end the login.
+			if strings.TrimSpace(q.Get("state")) != state {
+				writeOAuthHTML(w, http.StatusBadRequest, "Invalid OAuth callback (state mismatch).", "")
+				return
+			}
 			if errParam := strings.TrimSpace(q.Get("error")); errParam != "" {
 				writeOAuthHTML(w, http.StatusBadRequest, "OpenAI authentication failed.", "Error: "+errParam)
 				deliver(cbOutcome{err: fmt.Errorf("OpenAI Codex authorization failed: %s", errParam)})
 				return
 			}
-			gotState := strings.TrimSpace(q.Get("state"))
 			gotCode := strings.TrimSpace(q.Get("code"))
-			if gotState != state || gotCode == "" {
-				writeOAuthHTML(w, http.StatusBadRequest, "Invalid OAuth callback (state mismatch or missing code).", "")
+			if gotCode == "" {
+				writeOAuthHTML(w, http.StatusBadRequest, "Invalid OAuth callback (missing code).", "")
 				return
 			}
 			writeOAuthHTML(w, http.StatusOK, "OpenAI authentication completed. You can close this window.", "")
@@ -212,7 +217,10 @@ func LoginOpenAICodexBrowser(ctx context.Context, interaction Interaction, opts 
 			_ = srv.Close()
 			_ = ln.Close()
 		}()
-	} else if interaction.PromptManualInput == nil {
+	} else {
+		interaction.notifyCallbackUnavailable(opts.CallbackPort, listenErr)
+	}
+	if listenErr != nil && interaction.PromptManualInput == nil {
 		return ai.Credential{}, fmt.Errorf("failed to bind OAuth callback server on %s:%d and no manual input prompt is available: %w", opts.CallbackHost, opts.CallbackPort, listenErr)
 	}
 
@@ -472,7 +480,7 @@ func requestOpenAICodexCredential(ctx context.Context, opts OpenAICodexOptions, 
 		ExpiresIn    float64 `json:"expires_in"`
 	}
 	if err := json.Unmarshal(body, &tok); err != nil || strings.TrimSpace(tok.AccessToken) == "" || strings.TrimSpace(tok.RefreshToken) == "" || tok.ExpiresIn <= 0 {
-		return ai.Credential{}, fmt.Errorf("OpenAI Codex token %s response missing fields: %s", op, strings.TrimSpace(string(body)))
+		return ai.Credential{}, fmt.Errorf("OpenAI Codex token %s response is missing required fields", op) // the body may hold a token
 	}
 	accountID, err := ExtractChatGPTAccountID(tok.AccessToken)
 	if err != nil {

@@ -636,16 +636,15 @@ func runSingleSummaryCall(ctx context.Context, promptText string, opts Options) 
 	tx := ai.NormalizeContext(summarizationSystemPrompt, nil, []ai.Message{
 		ai.NewUserTextMessage(promptText),
 	})
-	maxTok := int(math.Floor(float64(max(opts.Model.MaxTokens, 8192)) * 0.8))
-	if maxTok > 16384 {
-		maxTok = 16384
-	}
+	// Leave MaxTokens unset (0) so each provider driver sizes output from the
+	// model's limit and remaining context window (matching normal turns and
+	// upstream #11036 / #13546); a fixed 16k cap starves output when high/max
+	// reasoning consumes the budget.
 	stream := opts.StreamFn(ctx, opts.Model, tx, ai.StreamOptions{
 		APIKey:     opts.APIKey,
 		Env:        opts.Env,
 		Headers:    opts.Headers,
 		Reasoning:  opts.Thinking,
-		MaxTokens:  maxTok,
 		SessionID:  opts.SessionID,
 		MaxRetries: 2,
 	})
