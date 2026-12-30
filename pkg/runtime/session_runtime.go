@@ -1079,15 +1079,41 @@ func (rt *SessionRuntime) resolveInitialModelAndThinking(opts Options, restored 
 		}
 	}
 
-	// Default: DeepSeek default model or first available model in registry
-	if m, ok := rt.registry.ResolveModel(deepseek.ProviderID, deepseek.DefaultModelID); ok {
+	// Default: prefer DeepSeek when it has configured credentials; otherwise pick the first
+	// authenticated model from AvailableModels, falling back to DeepSeek when unauthenticated.
+	if m, _ := ResolveAuthenticatedDefaultModel(rt.registry, rt.opts.Env); m.ID != "" {
 		return m, clampThinkingForModel(m, thinking), nil
 	}
-	all := rt.registry.AvailableModels(rt.opts.Env)
-	if len(all) > 0 {
-		return all[0], clampThinkingForModel(all[0], thinking), nil
-	}
 	return ai.Model{}, thinking, nil
+}
+
+// ResolveAuthenticatedDefaultModel selects the default model when no explicit flag,
+// restored session model, or settings.json default is configured. It prefers DeepSeek
+// when DeepSeek has configured credentials, otherwise selects the first authenticated
+// model from AvailableModels, and falls back to DeepSeek (or the first registered model)
+// only when no registered provider has configured credentials.
+func ResolveAuthenticatedDefaultModel(reg *ai.Registry, env map[string]string) (ai.Model, bool) {
+	if reg == nil {
+		return ai.Model{}, false
+	}
+	if reg.HasConfiguredAuth(deepseek.ProviderID, env) {
+		if m, ok := reg.ResolveModel(deepseek.ProviderID, deepseek.DefaultModelID); ok {
+			return m, true
+		}
+	}
+	all := reg.AvailableModels(env)
+	for _, m := range all {
+		if reg.HasConfiguredAuth(m.Provider, env) {
+			return m, true
+		}
+	}
+	if m, ok := reg.ResolveModel(deepseek.ProviderID, deepseek.DefaultModelID); ok {
+		return m, false
+	}
+	if len(all) > 0 {
+		return all[0], false
+	}
+	return ai.Model{}, false
 }
 
 func clampThinkingForModel(m ai.Model, lvl ai.ThinkingLevel) ai.ThinkingLevel {

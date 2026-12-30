@@ -451,6 +451,13 @@ func (r *Registry) Provider(id string) (*Provider, bool) {
 	return &cp, true
 }
 
+// ProviderIDs returns all registered provider IDs (including virtual-model-only providers) in deterministic order.
+func (r *Registry) ProviderIDs() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.orderedProviderIDsLocked()
+}
+
 // ResolveModel looks up (provider, modelID); if provider is empty, searches all providers (including virtual models).
 func (r *Registry) ResolveModel(providerID, modelID string) (Model, bool) {
 	r.mu.RLock()

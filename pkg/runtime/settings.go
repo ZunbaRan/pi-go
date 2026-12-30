@@ -1,9 +1,12 @@
 package runtime
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"pi-go/pkg/agent"
 	"pi-go/pkg/ai"
@@ -148,4 +151,44 @@ func LoadUserSettings(agentDir, cwd string) UserSettings {
 		}
 	}
 	return out
+}
+
+// EnsureDefaultProvider saves defaultProvider to <agentDir>/settings.json when no defaultProvider
+// is already configured there, preserving any existing settings fields.
+// It returns updated=true if settings.json was written, along with the active defaultProvider value.
+func EnsureDefaultProvider(agentDir, providerID string) (updated bool, activeProvider string, err error) {
+	providerID = strings.TrimSpace(providerID)
+	if agentDir == "" || providerID == "" {
+		return false, providerID, nil
+	}
+	settingsPath := filepath.Join(agentDir, "settings.json")
+	doc := make(map[string]any)
+	data, readErr := os.ReadFile(settingsPath)
+	if readErr == nil {
+		cleaned := bytes.TrimSpace(ai.StripJSONComments(data))
+		if len(cleaned) > 0 {
+			if err := json.Unmarshal(cleaned, &doc); err != nil {
+				return false, "", fmt.Errorf("parsing %s: %w", settingsPath, err)
+			}
+		}
+	} else if !os.IsNotExist(readErr) {
+		return false, "", readErr
+	}
+
+	if existing, ok := doc["defaultProvider"].(string); ok && strings.TrimSpace(existing) != "" {
+		return false, strings.TrimSpace(existing), nil
+	}
+
+	doc["defaultProvider"] = providerID
+	if err := os.MkdirAll(agentDir, 0o700); err != nil {
+		return false, "", err
+	}
+	encoded, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return false, "", err
+	}
+	if err := os.WriteFile(settingsPath, append(encoded, '\n'), 0o600); err != nil {
+		return false, "", err
+	}
+	return true, providerID, nil
 }

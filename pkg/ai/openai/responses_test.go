@@ -537,3 +537,61 @@ func TestOpenAICodexResponsesDriverAndCustomModelsJSONEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected final assistant message: %+v", last)
 	}
 }
+
+func TestMissingAPIKeyErrorsIncludeRecoveryGuidance(t *testing.T) {
+	tx := ai.NormalizeContext("", nil, []ai.Message{ai.NewUserTextMessage("hello")})
+	cases := []struct {
+		name      string
+		driver    ai.APIDriver
+		model     ai.Model
+		wantParts []string
+	}{
+		{
+			name:   "deepseek completions",
+			driver: openai.New(),
+			model: ai.Model{
+				ID:       "deepseek-flash",
+				API:      openai.DriverName,
+				Provider: "deepseek",
+				BaseURL:  "https://api.deepseek.com",
+			},
+			wantParts: []string{"No API key for provider: deepseek", "DEEPSEEK_API_KEY", "--login", "--provider", "--auth-status"},
+		},
+		{
+			name:   "openai responses",
+			driver: openai.NewResponses(),
+			model: ai.Model{
+				ID:       "gpt-5.4",
+				API:      openai.ResponsesDriverName,
+				Provider: openai.OpenAIProviderID,
+				BaseURL:  openai.OpenAIDefaultBaseURL,
+			},
+			wantParts: []string{"No API key for provider: openai", "OPENAI_API_KEY", "--login openai", "--provider", "--auth-status"},
+		},
+		{
+			name:   "openai-codex responses",
+			driver: openai.NewCodexResponses(),
+			model: ai.Model{
+				ID:       "gpt-5.4",
+				API:      openai.CodexResponsesDriverName,
+				Provider: openai.OpenAICodexProviderID,
+				BaseURL:  openai.OpenAICodexDefaultBaseURL,
+			},
+			wantParts: []string{"No API key for provider: openai-codex", "--login openai-codex", "--provider", "--auth-status"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := tc.driver.Stream(context.Background(), tc.model, tx, ai.StreamOptions{}).Result()
+			if res.StopReason != ai.StopError {
+				t.Fatalf("expected StopError, got %q (err=%q)", res.StopReason, res.ErrorMessage)
+			}
+			for _, part := range tc.wantParts {
+				if !strings.Contains(res.ErrorMessage, part) {
+					t.Errorf("expected error message to contain %q, got: %q", part, res.ErrorMessage)
+				}
+			}
+		})
+	}
+}

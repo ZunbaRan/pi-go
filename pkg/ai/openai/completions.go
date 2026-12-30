@@ -333,7 +333,21 @@ func resolveClientKey(model ai.Model, apiKey string, optHeaders, modelHeaders ma
 			}
 		}
 	}
-	return "", fmt.Errorf("No API key for provider: %s", model.Provider)
+	return "", missingAPIKeyError(model.Provider)
+}
+
+func missingAPIKeyError(provider string) error {
+	prov := strings.TrimSpace(provider)
+	switch strings.ToLower(prov) {
+	case "deepseek":
+		return fmt.Errorf("No API key for provider: %s. Set DEEPSEEK_API_KEY, authenticate another provider with --login <provider> (e.g. openai, openai-codex, antigravity), select a configured provider with --provider <name>, or check --auth-status", prov)
+	case OpenAIProviderID:
+		return fmt.Errorf("No API key for provider: %s. Set OPENAI_API_KEY, run --login openai, select another provider with --provider <name>, or check --auth-status", prov)
+	case OpenAICodexProviderID:
+		return fmt.Errorf("No API key for provider: %s. Run --login openai-codex (or --login openai-codex-device), select another provider with --provider <name>, or check --auth-status", prov)
+	default:
+		return fmt.Errorf("No API key for provider: %s. Configure an API key in environment, models.json, or auth.json, run --login <provider> for a supported provider, select another provider with --provider <name>, or check --auth-status", prov)
+	}
 }
 
 func buildCompletionsURL(baseURL string) string {

@@ -549,37 +549,8 @@ func runAuthCommand(ctx context.Context, agentDir string, parsed cliArgs) int {
 	}
 
 	if parsed.authStatus {
-		entries := store.List()
-		fmt.Printf("Auth storage: %s\n", authPath)
-		if len(entries) == 0 {
-			fmt.Println("  (no credentials stored in auth.json)")
-		}
-		for _, info := range entries {
-			status := string(info.Type)
-			if info.Type == ai.CredentialOAuth {
-				if info.Expired {
-					status += " (expired, will auto-refresh)"
-				} else {
-					status += " (active)"
-				}
-			}
-			fmt.Printf("  %-20s %s\n", info.ProviderID, status)
-		}
-		agyStatus := acp.ProbeSignIn(acp.AuthOptions{
-			ProfileDir: os.Getenv("PI_ACP_PROFILE_DIR"),
-		})
-		switch {
-		case !agyStatus.BinaryFound:
-			fmt.Printf("  %-20s agy binary not found on PATH\n", acp.ProviderID)
-		case agyStatus.SignedIn:
-			hint := agyStatus.Source
-			if agyStatus.AccountHint != "" {
-				hint += ": " + agyStatus.AccountHint
-			}
-			fmt.Printf("  %-20s official agy acp signed in (%s)\n", acp.ProviderID, hint)
-		default:
-			fmt.Printf("  %-20s agy installed (%s), not signed in\n", acp.ProviderID, agyStatus.BinaryPath)
-		}
+		cwd, _ := os.Getwd()
+		printAuthStatus(os.Stdout, agentDir, cwd, store, nil, acp.ProbeSignIn)
 		return 0
 	}
 
@@ -617,23 +588,7 @@ func runAuthCommand(ctx context.Context, agentDir string, parsed cliArgs) int {
 				<-pCtx.Done()
 				return "", pCtx.Err()
 			}
-			type lineRes struct {
-				line string
-				err  error
-			}
-			ch := make(chan lineRes, 1)
-			go func() {
-				reader := bufio.NewReader(os.Stdin)
-				line, rErr := reader.ReadString('\n')
-				ch <- lineRes{line: strings.TrimSpace(line), err: rErr}
-			}()
-			_ = message
-			select {
-			case <-pCtx.Done():
-				return "", pCtx.Err()
-			case res := <-ch:
-				return res.line, res.err
-			}
+			return readManualInput(pCtx, os.Stdin, os.Stdout, message)
 		},
 	}
 
@@ -649,6 +604,7 @@ func runAuthCommand(ctx context.Context, agentDir string, parsed cliArgs) int {
 			return 1
 		}
 		fmt.Printf("Authenticated OpenAI (Sign in with ChatGPT) and saved credentials to %s.\n", authPath)
+		finalizeLoginSuccess(os.Stdout, agentDir, oauth.OpenAIProviderID)
 		return 0
 
 	case "openai-codex", "codex":
@@ -662,6 +618,7 @@ func runAuthCommand(ctx context.Context, agentDir string, parsed cliArgs) int {
 			return 1
 		}
 		fmt.Printf("Authenticated OpenAI Codex and saved credentials to %s.\n", authPath)
+		finalizeLoginSuccess(os.Stdout, agentDir, oauth.OpenAICodexProviderID)
 		return 0
 
 	case "openai-codex-device", "codex-device":
@@ -675,6 +632,7 @@ func runAuthCommand(ctx context.Context, agentDir string, parsed cliArgs) int {
 			return 1
 		}
 		fmt.Printf("Authenticated OpenAI Codex (device code) and saved credentials to %s.\n", authPath)
+		finalizeLoginSuccess(os.Stdout, agentDir, oauth.OpenAICodexProviderID)
 		return 0
 
 	case "antigravity", "agy":
@@ -693,10 +651,180 @@ func runAuthCommand(ctx context.Context, agentDir string, parsed cliArgs) int {
 			return 1
 		}
 		fmt.Println("Google Antigravity (`agy acp --login`) sign-in completed.")
+		finalizeLoginSuccess(os.Stdout, agentDir, acp.ProviderID)
 		return 0
 
 	default:
 		fmt.Fprintf(os.Stderr, "Unsupported --login provider %q (supported: openai, openai-codex, openai-codex-device, antigravity)\n", parsed.loginProvider)
 		return 1
+	}
+}
+
+func lookupAuthEnv(key string, env map[string]string) string {
+	if env != nil {
+		if v, ok := env[key]; ok {
+			return v
+		}
+	}
+	return os.Getenv(key)
+}
+
+func formatStoredCredentialStatus(info ai.CredentialInfo) string {
+	status := string(info.Type)
+	if info.Type == ai.CredentialOAuth {
+		if info.Expired {
+			status += " (expired, will auto-refresh)"
+		} else {
+			status += " (active)"
+		}
+	}
+	return status
+}
+
+func printAuthStatus(
+	w io.Writer,
+	agentDir, cwd string,
+	store *ai.AuthStorage,
+	env map[string]string,
+	probeACP func(acp.AuthOptions) acp.SignInStatus,
+) {
+	authPath := filepath.Join(agentDir, "auth.json")
+	entries := store.List()
+	storedByProvider := make(map[string]ai.CredentialInfo, len(entries))
+	for _, info := range entries {
+		storedByProvider[info.ProviderID] = info
+	}
+
+	reg := runtime.DefaultRegistry()
+	if store != nil {
+		reg.SetAuthStorage(store)
+	}
+	modelsPath := filepath.Join(agentDir, "models.json")
+	if err := reg.LoadModelsJSON(modelsPath); err != nil {
+		fmt.Fprintf(w, "Warning: failed to load %s: %v\n", modelsPath, err)
+	}
+
+	fmt.Fprintf(w, "Auth storage: %s\n", authPath)
+	if len(entries) == 0 {
+		fmt.Fprintln(w, "  (no credentials stored in auth.json)")
+	}
+	for _, info := range entries {
+		fmt.Fprintf(w, "  %-20s %s\n", info.ProviderID, formatStoredCredentialStatus(info))
+	}
+
+	if probeACP == nil {
+		probeACP = acp.ProbeSignIn
+	}
+	agyStatus := probeACP(acp.AuthOptions{
+		ProfileDir: lookupAuthEnv("PI_ACP_PROFILE_DIR", env),
+	})
+
+	fmt.Fprintln(w, "Providers:")
+	for _, provID := range reg.ProviderIDs() {
+		var sources []string
+		if info, ok := storedByProvider[provID]; ok {
+			sources = append(sources, "auth.json: "+formatStoredCredentialStatus(info))
+		}
+		if p, ok := reg.Provider(provID); ok && p != nil {
+			for _, envName := range p.EnvKeys {
+				if strings.TrimSpace(lookupAuthEnv(envName, env)) != "" {
+					sources = append(sources, fmt.Sprintf("env (%s)", envName))
+				}
+			}
+			if strings.TrimSpace(p.StaticKey) != "" && strings.TrimSpace(ai.ResolveConfigValue(p.StaticKey, env)) != "" {
+				sources = append(sources, "models.json (apiKey)")
+			}
+			if len(p.Headers) > 0 {
+				sources = append(sources, "models.json (headers)")
+			}
+			if p.AuthHeader != nil && !*p.AuthHeader {
+				sources = append(sources, "models.json (authHeader: false)")
+			}
+		}
+		if provID == acp.ProviderID {
+			switch {
+			case agyStatus.SignedIn:
+				hint := agyStatus.Source
+				if agyStatus.AccountHint != "" {
+					hint += ": " + agyStatus.AccountHint
+				}
+				sources = append(sources, fmt.Sprintf("official agy acp signed in (%s)", hint))
+			case len(sources) == 0 && !agyStatus.BinaryFound:
+				sources = append(sources, "agy binary not found on PATH")
+			case len(sources) == 0:
+				sources = append(sources, fmt.Sprintf("agy installed (%s), not signed in", agyStatus.BinaryPath))
+			}
+		}
+		if len(sources) == 0 {
+			fmt.Fprintf(w, "  %-20s not configured\n", provID)
+		} else {
+			fmt.Fprintf(w, "  %-20s %s\n", provID, strings.Join(sources, "; "))
+		}
+	}
+
+	userSettings := runtime.LoadUserSettings(agentDir, cwd)
+	if userSettings.DefaultProvider != "" || userSettings.DefaultModel != "" {
+		if m, ok := reg.ResolveModel(userSettings.DefaultProvider, userSettings.DefaultModel); ok {
+			fmt.Fprintf(w, "Effective default provider: %s (model: %s, from settings.json)\n", m.Provider, m.ID)
+		} else if userSettings.DefaultProvider != "" {
+			fmt.Fprintf(w, "Effective default provider: %s (from settings.json)\n", userSettings.DefaultProvider)
+		} else {
+			fmt.Fprintf(w, "Effective default model: %s (from settings.json)\n", userSettings.DefaultModel)
+		}
+		return
+	}
+
+	if m, hasAuth := runtime.ResolveAuthenticatedDefaultModel(reg, env); m.Provider != "" {
+		if hasAuth {
+			fmt.Fprintf(w, "Effective default provider: %s (model: %s)\n", m.Provider, m.ID)
+		} else {
+			fmt.Fprintf(w, "Effective default provider: %s (model: %s, unauthenticated fallback)\n", m.Provider, m.ID)
+		}
+	} else {
+		fmt.Fprintln(w, "Effective default provider: (none)")
+	}
+}
+
+func readManualInput(pCtx context.Context, in io.Reader, out io.Writer, message string) (string, error) {
+	if msg := strings.TrimSpace(message); msg != "" && out != nil {
+		fmt.Fprintf(out, "\n%s\n> ", msg)
+	}
+	type lineRes struct {
+		line string
+		err  error
+	}
+	ch := make(chan lineRes, 1)
+	go func() {
+		reader := bufio.NewReader(in)
+		line, rErr := reader.ReadString('\n')
+		trimmed := strings.TrimSpace(line)
+		if rErr == io.EOF && trimmed != "" {
+			rErr = nil
+		}
+		ch <- lineRes{line: trimmed, err: rErr}
+	}()
+	select {
+	case <-pCtx.Done():
+		return "", pCtx.Err()
+	case res := <-ch:
+		return res.line, res.err
+	}
+}
+
+func finalizeLoginSuccess(out io.Writer, agentDir, providerID string) {
+	settingsPath := filepath.Join(agentDir, "settings.json")
+	updated, active, err := runtime.EnsureDefaultProvider(agentDir, providerID)
+	if err != nil {
+		fmt.Fprintf(out, "Warning: failed to update %s: %v\n", settingsPath, err)
+		fmt.Fprintf(out, "Provider %q is now authenticated. Use --provider %s if another default is configured.\n", providerID, providerID)
+		return
+	}
+	switch {
+	case updated:
+		fmt.Fprintf(out, "Active default provider: %s (saved defaultProvider to %s).\n", active, settingsPath)
+	case active == providerID:
+		fmt.Fprintf(out, "Active default provider: %s (already configured in %s).\n", active, settingsPath)
+	default:
+		fmt.Fprintf(out, "Active default provider remains %s (from %s). Use --provider %s to select %s explicitly.\n", active, settingsPath, providerID, providerID)
 	}
 }
