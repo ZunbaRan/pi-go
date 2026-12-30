@@ -218,3 +218,78 @@ settled:
 		t.Errorf("rpc server returned error: %v", err)
 	}
 }
+
+func TestRPCStartupDiagnosticsAndGetState(t *testing.T) {
+	work := t.TempDir()
+	agentDir := filepath.Join(work, "agent")
+	if err := os.MkdirAll(agentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settingsPath := filepath.Join(agentDir, "settings.json")
+	mcpPath := filepath.Join(agentDir, "mcp.json")
+	if err := os.WriteFile(settingsPath, []byte(`{ broken settings`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mcpPath, []byte(`{ broken mcp`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rt, err := runtime.New(ctx, runtime.Options{
+		Cwd:            work,
+		AgentDir:       agentDir,
+		NoSession:      true,
+		Provider:       "deepseek",
+		Model:          "deepseek-flash",
+		NoBuiltinTools: true,
+		NoContextFiles: true,
+		NoSkills:       true,
+	})
+	if err != nil {
+		t.Fatalf("runtime.New failed: %v", err)
+	}
+	defer rt.Close()
+
+	var outBuf bytes.Buffer
+	inBuf := bytes.NewBufferString(`{"id":"st-1","type":"get_state"}` + "\n")
+	srv := rpc.NewServer(rt, &outBuf)
+	if err := srv.Serve(ctx, inBuf); err != nil {
+		t.Fatalf("Serve failed: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(outBuf.String()), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected startup_diagnostics event and get_state response, got %d lines:\n%s", len(lines), outBuf.String())
+	}
+
+	sawStartupEvent := false
+	sawStateDiags := false
+	for _, raw := range lines {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+			t.Fatalf("RPC stdout emitted non-JSON line %q: %v", raw, err)
+		}
+		if obj["type"] == "startup_diagnostics" {
+			diags, _ := obj["diagnostics"].([]any)
+			if len(diags) >= 2 {
+				sawStartupEvent = true
+			}
+		}
+		if obj["type"] == "response" && obj["id"] == "st-1" && obj["command"] == "get_state" {
+			data, _ := obj["data"].(map[string]any)
+			diags, _ := data["diagnostics"].([]any)
+			rawData, _ := json.Marshal(diags)
+			if strings.Contains(string(rawData), "settings.json") && strings.Contains(string(rawData), "mcp.json") {
+				sawStateDiags = true
+			}
+		}
+	}
+	if !sawStartupEvent {
+		t.Errorf("expected startup_diagnostics event on RPC stdout, got:\n%s", outBuf.String())
+	}
+	if !sawStateDiags {
+		t.Errorf("expected get_state data.diagnostics to include settings.json and mcp.json, got:\n%s", outBuf.String())
+	}
+}

@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -9,6 +11,7 @@ import (
 	"pi-go/pkg/ai"
 	"pi-go/pkg/codemode"
 	"pi-go/pkg/compaction"
+	"pi-go/pkg/skills"
 )
 
 // UserSettings mirrors Pi's <agentDir>/settings.json and <cwd>/.pi/settings.json fields.
@@ -57,8 +60,9 @@ type rawSettingsJSON struct {
 	} `json:"codemode"`
 }
 
-// LoadUserSettings merges <agentDir>/settings.json and <cwd>/.pi/settings.json over Pi defaults.
-func LoadUserSettings(agentDir, cwd string) UserSettings {
+// LoadUserSettings merges <agentDir>/settings.json and <cwd>/.pi/settings.json over Pi defaults,
+// returning any non-fatal read or parse warnings as diagnostics.
+func LoadUserSettings(agentDir, cwd string) (UserSettings, []skills.Diagnostic) {
 	out := UserSettings{
 		SteeringMode:         agent.QueueOneAtATime,
 		FollowUpMode:         agent.QueueOneAtATime,
@@ -77,13 +81,26 @@ func LoadUserSettings(agentDir, cwd string) UserSettings {
 		paths = append(paths, filepath.Join(cwd, ".pi", "settings.json"))
 	}
 
+	var diags []skills.Diagnostic
 	for _, p := range paths {
 		data, err := os.ReadFile(p)
 		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				diags = append(diags, skills.Diagnostic{
+					Type:    "warning",
+					Message: fmt.Sprintf("failed to read settings.json: %v", err),
+					Path:    p,
+				})
+			}
 			continue
 		}
 		var raw rawSettingsJSON
-		if json.Unmarshal(ai.StripJSONComments(data), &raw) != nil {
+		if err := json.Unmarshal(ai.StripJSONComments(data), &raw); err != nil {
+			diags = append(diags, skills.Diagnostic{
+				Type:    "warning",
+				Message: fmt.Sprintf("failed to parse settings.json: %v", err),
+				Path:    p,
+			})
 			continue
 		}
 		if raw.DefaultProvider != "" {
@@ -147,5 +164,5 @@ func LoadUserSettings(agentDir, cwd string) UserSettings {
 			}
 		}
 	}
-	return out
+	return out, diags
 }

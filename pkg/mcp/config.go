@@ -6,6 +6,7 @@ package mcp
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -125,6 +126,9 @@ func LoadConfig(agentDir, cwd string, projectTrusted bool) LoadedConfig {
 	loadFile := func(path string, isProject bool) {
 		data, err := os.ReadFile(path)
 		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				out.Errors = append(out.Errors, fmt.Sprintf("%s: %v", path, err))
+			}
 			return
 		}
 		var parsed rawMCPFile

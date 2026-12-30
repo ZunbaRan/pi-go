@@ -21,6 +21,7 @@ import (
 	"pi-go/pkg/ai/oauth"
 	"pi-go/pkg/rpc"
 	"pi-go/pkg/runtime"
+	"pi-go/pkg/skills"
 	"pi-go/pkg/tools"
 )
 
@@ -389,7 +390,14 @@ func run() int {
 	if parsed.listModels {
 		reg := runtime.DefaultRegistry()
 		agentDir := runtime.ResolveAgentDir(parsed.agentDir, nil)
-		_ = reg.LoadModelsJSON(filepath.Join(agentDir, "models.json"))
+		modelsPath := filepath.Join(agentDir, "models.json")
+		if err := reg.LoadModelsJSON(modelsPath); err != nil {
+			writeDiagnostics(os.Stderr, []skills.Diagnostic{{
+				Type:    "warning",
+				Message: err.Error(),
+				Path:    modelsPath,
+			}})
+		}
 		pat := strings.ToLower(parsed.listModelsPattern)
 		models := reg.AllModels()
 		ai.SortModelsForList(models)
@@ -447,6 +455,8 @@ func run() int {
 		return 1
 	}
 	defer rt.Close()
+
+	writeDiagnostics(os.Stderr, rt.Diagnostics())
 
 	// 1. Headless RPC mode (`--mode rpc`)
 	if parsed.mode == "rpc" {
@@ -698,5 +708,19 @@ func runAuthCommand(ctx context.Context, agentDir string, parsed cliArgs) int {
 	default:
 		fmt.Fprintf(os.Stderr, "Unsupported --login provider %q (supported: openai, openai-codex, openai-codex-device, antigravity)\n", parsed.loginProvider)
 		return 1
+	}
+}
+
+func writeDiagnostics(w io.Writer, diags []skills.Diagnostic) {
+	for _, d := range diags {
+		kind := d.Type
+		if kind == "" {
+			kind = "warning"
+		}
+		if d.Path != "" && !strings.Contains(d.Message, d.Path) {
+			fmt.Fprintf(w, "%s: %s: %s\n", kind, d.Path, d.Message)
+		} else {
+			fmt.Fprintf(w, "%s: %s\n", kind, d.Message)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"pi-go/pkg/codemode"
 	"pi-go/pkg/extensions"
 	"pi-go/pkg/mcp"
+	"pi-go/pkg/skills"
 	"pi-go/pkg/toolsearch"
 )
 
@@ -145,6 +147,29 @@ func BuiltinMCPExtension(initCtx context.Context, rt *SessionRuntime) extensions
 			}
 
 			loadedMCP := mcp.LoadConfig(rt.agentDir, rt.cwd, true)
+			var mcpDiags []skills.Diagnostic
+			globalMCPPath := ""
+			if rt.agentDir != "" {
+				globalMCPPath = filepath.Join(rt.agentDir, "mcp.json")
+			}
+			projectMCPPath := ""
+			if rt.cwd != "" {
+				projectMCPPath = filepath.Join(rt.cwd, ".pi", "mcp.json")
+			}
+			for _, errMsg := range loadedMCP.Errors {
+				diagPath := ""
+				switch {
+				case globalMCPPath != "" && strings.HasPrefix(errMsg, globalMCPPath):
+					diagPath = globalMCPPath
+				case projectMCPPath != "" && strings.HasPrefix(errMsg, projectMCPPath):
+					diagPath = projectMCPPath
+				}
+				mcpDiags = append(mcpDiags, skills.Diagnostic{
+					Type:    "warning",
+					Message: errMsg,
+					Path:    diagPath,
+				})
+			}
 			merged := loadedMCP.Servers
 			autoCM = loadedMCP.AutoEnableCodemode
 			if len(rt.opts.ExtraMCPEntries) > 0 {
@@ -201,6 +226,7 @@ func BuiltinMCPExtension(initCtx context.Context, rt *SessionRuntime) extensions
 			entries = merged
 			if len(entries) == 0 {
 				mu.Unlock()
+				rt.setMCPDiagnostics(mcpDiags)
 				return
 			}
 
@@ -233,7 +259,17 @@ func BuiltinMCPExtension(initCtx context.Context, rt *SessionRuntime) extensions
 				}
 			}()
 
-			connected, _ := newMgr.ConnectAll(cCtx)
+			connected, connErrs := newMgr.ConnectAll(cCtx)
+			for _, connErr := range connErrs {
+				if connErr == nil {
+					continue
+				}
+				mcpDiags = append(mcpDiags, skills.Diagnostic{
+					Type:    "warning",
+					Message: connErr.Error(),
+				})
+			}
+			rt.setMCPDiagnostics(mcpDiags)
 
 			mu.Lock()
 			for _, t := range connected {

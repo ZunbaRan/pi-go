@@ -3,7 +3,10 @@ package sdk_test
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -188,6 +191,64 @@ func TestBackendCloseTerminatesEventsRangeCleanly(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("for range b.Events() did not terminate after Close()")
+	}
+}
+
+func TestSDKBackendStartupDiagnosticsAndLogf(t *testing.T) {
+	work := t.TempDir()
+	agentDir := filepath.Join(work, "agent")
+	if err := os.MkdirAll(agentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentDir, "settings.json"), []byte(`{ bad settings`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentDir, "auth.json"), []byte(`{ bad auth`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var logMu sync.Mutex
+	var logs []string
+	b := sdk.New(sdk.Config{
+		Cwd:            work,
+		AgentDir:       agentDir,
+		NoSession:      true,
+		Provider:       "deepseek",
+		Model:          "deepseek-v4-flash",
+		APIKey:         "dummy",
+		NoContextFiles: true,
+		NoSkills:       true,
+		Logf: func(format string, args ...any) {
+			logMu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			logMu.Unlock()
+		},
+	})
+	if err := b.Start(context.Background()); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer b.Close()
+
+	diags := b.Diagnostics()
+	hasSettings := false
+	hasAuth := false
+	for _, d := range diags {
+		if strings.Contains(d.Path, "settings.json") {
+			hasSettings = true
+		}
+		if strings.Contains(d.Path, "auth.json") {
+			hasAuth = true
+		}
+	}
+	if !hasSettings || !hasAuth {
+		t.Fatalf("expected settings.json and auth.json in Backend.Diagnostics(), got: %+v", diags)
+	}
+
+	logMu.Lock()
+	joinedLogs := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if !strings.Contains(joinedLogs, "settings.json") || !strings.Contains(joinedLogs, "auth.json") {
+		t.Fatalf("expected Config.Logf to log settings.json and auth.json diagnostics, got:\n%s", joinedLogs)
 	}
 }
 

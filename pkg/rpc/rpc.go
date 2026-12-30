@@ -141,6 +141,13 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 	})
 	defer unsub()
 
+	if diags := s.rt.Diagnostics(); len(diags) > 0 {
+		s.writeObj(map[string]any{
+			"type":        "startup_diagnostics",
+			"diagnostics": diags,
+		})
+	}
+
 	var promptWG sync.WaitGroup
 	defer promptWG.Wait()
 

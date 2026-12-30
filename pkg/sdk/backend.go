@@ -21,6 +21,7 @@ import (
 	"pi-go/pkg/extensions"
 	"pi-go/pkg/mcp"
 	"pi-go/pkg/runtime"
+	"pi-go/pkg/skills"
 )
 
 // Status represents the in-process backend lifecycle state (matching agent-lite's agent.Status).
@@ -206,6 +207,17 @@ func (b *Backend) startLocked(ctx context.Context) error {
 	}
 	b.rt = rt
 	b.busy = false
+	for _, d := range rt.Diagnostics() {
+		kind := d.Type
+		if kind == "" {
+			kind = "warning"
+		}
+		if d.Path != "" && !strings.Contains(d.Message, d.Path) {
+			b.cfg.Logf("pi-go sdk: startup %s (%s): %s", kind, d.Path, d.Message)
+		} else {
+			b.cfg.Logf("pi-go sdk: startup %s: %s", kind, d.Message)
+		}
+	}
 	b.unsub = rt.Subscribe(b.handleSessionEvent)
 	b.setStatusLocked(Ready)
 	return nil
@@ -477,6 +489,17 @@ func (b *Backend) Status() Status {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.status
+}
+
+// Diagnostics returns startup and resource-loading diagnostics from the active runtime.
+func (b *Backend) Diagnostics() []skills.Diagnostic {
+	b.mu.Lock()
+	rt := b.rt
+	b.mu.Unlock()
+	if rt == nil {
+		return nil
+	}
+	return rt.Diagnostics()
 }
 
 // Restart cleanly closes the current SessionRuntime and starts a fresh one.
